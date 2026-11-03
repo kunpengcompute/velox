@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <atomic>
+
 #include "velox/common/memory/HashStringAllocator.h"
 #include "velox/common/memory/MemoryAllocator.h"
 #include "velox/core/PlanNode.h"
@@ -468,6 +470,37 @@ class RowContainer {
       int32_t numRows,
       RowColumn col,
       const BufferPtr& result);
+
+  /// Plugin seam for micro-operator implementations of batch string
+  /// extraction. A dynamically loaded plugin may install a hook with
+  /// 'setExtractStringsBatchHook'; when a hook is installed, the string-column
+  /// branches of 'extractValuesWithNulls'/'extractValuesNoNulls' delegate to
+  /// it and only fall back to the built-in implementation if the hook returns
+  /// false.
+  ///
+  /// The hook receives the rows/rowNumbers and the column layout of the
+  /// string column being extracted and must return true when the rows were
+  /// fully extracted. It is expected to be installed once at startup (before
+  /// tasks run) and must be thread-safe. Built-in behavior is unchanged when
+  /// no hook is installed (a single acquire atomic load per batch).
+  using ExtractStringsBatchHook = bool (*)(
+      const char* const* rows,
+      folly::Range<const vector_size_t*> rowNumbers,
+      int32_t numRows,
+      int32_t offset,
+      int32_t nullByte,
+      uint8_t nullMask,
+      int32_t resultOffset,
+      FlatVector<StringView>* result,
+      bool hasNulls);
+
+  /// Returns the currently installed hook, or nullptr.
+  static ExtractStringsBatchHook extractStringsBatchHook();
+
+  /// Installs (or clears, when 'hook' is nullptr) the micro-operator hook.
+  /// Returns the previously installed hook.
+  static ExtractStringsBatchHook setExtractStringsBatchHook(
+      ExtractStringsBatchHook hook);
 
   /// Copies the values at 'columnIndex' into 'result' for the 'numRows' rows
   /// pointed to by 'rows'. If an entry in 'rows' is null, sets corresponding
@@ -1108,6 +1141,23 @@ class RowContainer {
     auto maxRows = numRows + resultOffset;
     VELOX_DCHECK_LE(maxRows, result->size());
 
+    if constexpr (std::is_same_v<T, StringView>) {
+      if (auto* hook = extractStringsBatchHook()) {
+        if (hook(
+                rows,
+                rowNumbers,
+                numRows,
+                offset,
+                nullByte,
+                nullMask,
+                resultOffset,
+                result,
+                true)) {
+          return;
+        }
+      }
+    }
+
     BufferPtr& nullBuffer = result->mutableNulls(maxRows);
     auto nulls = nullBuffer->asMutable<uint64_t>();
     BufferPtr valuesBuffer = result->mutableValues(maxRows);
@@ -1144,6 +1194,24 @@ class RowContainer {
       FlatVector<T>* result) {
     auto maxRows = numRows + resultOffset;
     VELOX_DCHECK_LE(maxRows, result->size());
+
+    if constexpr (std::is_same_v<T, StringView>) {
+      if (auto* hook = extractStringsBatchHook()) {
+        if (hook(
+                rows,
+                rowNumbers,
+                numRows,
+                offset,
+                0,
+                0,
+                resultOffset,
+                result,
+                false)) {
+          return;
+        }
+      }
+    }
+
     BufferPtr valuesBuffer = result->mutableValues(maxRows);
     [[maybe_unused]] auto values = valuesBuffer->asMutableRange<T>();
     for (int32_t i = 0; i < numRows; ++i) {
