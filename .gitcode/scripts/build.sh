@@ -30,13 +30,20 @@ readonly CMAKE_HOME=${CMAKE_HOME:-/opt/buildtools/cmake-3.28.2-linux-aarch64}
 readonly THIRDPARTY_URL=https://boostkit-bigdata-public.obs.cn-north-4.myhuaweicloud.com/buildcache/velox/3rdparty_rely/velox_3rdparty_rely.tar.gz
 readonly DEPENDENCY_DIR=${DEPENDENCY_DIR:-/tmp/velox}
 readonly NUM_THREADS=${NUM_THREADS:-8}
+readonly GCC_TOOLSET_LIB=/opt/openEuler/gcc-toolset-12/root/usr/lib64
 
 usage() {
   echo "usage: $0 {compile|ut|package}" >&2
   exit 2
 }
 
+function setup_toolset_lib() {
+  [[ -d ${GCC_TOOLSET_LIB} ]] || return 0
+  export LD_LIBRARY_PATH="${GCC_TOOLSET_LIB}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+}
+
 function prepare() {
+  setup_toolset_lib
   echo "install common dependencies"
 }
 
@@ -70,9 +77,6 @@ ut)
   ut_velox
   ;;
 package)
-  : "${Product_Version:?版本构建需由工作流传入 Product_Version}"
-  : "${velox_Version:?请在 build.ini 的 [build] 段配置 velox_Version}"
-  : "${module:?版本构建需由工作流注入 module}"
   prepare
   build_velox
   package_velox
