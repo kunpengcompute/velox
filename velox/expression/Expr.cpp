@@ -31,9 +31,12 @@
 #include "velox/expression/FieldReference.h"
 #include "velox/expression/PeeledEncoding.h"
 #include "velox/expression/ScopedVarSetter.h"
+#include "velox/expression/SimpleFunctionRegistry.h"
 #include "velox/expression/VectorFunction.h"
+#include "velox/optimizer/CaseWhenRules.h"
 #include "velox/optimizer/ExpressionOptimizer.h"
 #include "velox/vector/SelectivityVector.h"
+#include "velox/vector/VariantToVector.h"
 #include "velox/vector/VectorSaver.h"
 
 DEFINE_bool(
@@ -1781,12 +1784,58 @@ ExprSet::ExprSet(
     : execCtx_(execCtx) {
   const auto* compilationSources = &sources;
   std::vector<core::TypedExprPtr> optimizedSources;
-  if (!execCtx || !execCtx->queryCtx() ||
-      execCtx->queryCtx()->queryConfig().optimizerEnabled()) {
-    velox::optimizer::ExpressionOptimizer optimizer(
-        {}, execCtx ? execCtx->queryCtx() : nullptr);
-    if (optimizer.hasActiveRules()) {
-      optimizedSources = optimizer.optimize(sources);
+  if (auto* queryCtx = execCtx ? execCtx->queryCtx() : nullptr;
+      queryCtx && queryCtx->queryConfig().optimizerEnabled()) {
+    optimizer::EGraphConfig config;
+    config.switchToInEnabled =
+        queryCtx->queryConfig().optimizerSwitchToInEnabled();
+
+    // IN binds an ARRAY constant. Allocate it in the execution pool so it
+    // stays alive through compilation and evaluation.
+    config.constantArrayFactory = [pool = execCtx->pool()](
+                                      const TypePtr& elementType,
+                                      const std::vector<variant>& values) {
+      return std::make_shared<core::ConstantTypedExpr>(
+          core::variantArrayToVector(ARRAY(elementType), values, pool));
+    };
+    // Match the compiler's vector-before-simple resolution order and reject
+    // unresolved functions or inconsistent result types.
+    config.functionDeterminismCheck = [](const std::string& name,
+                                         const std::vector<TypePtr>& inputTypes,
+                                         const TypePtr& resultType) {
+      if (!resultType) {
+        return false;
+      }
+      if (auto resolved = resolveVectorFunctionWithMetadata(name, inputTypes)) {
+        return resolved->second.deterministic &&
+            resolved->first->equivalent(*resultType);
+      }
+      if (auto resolved = simpleFunctions().resolveFunction(name, inputTypes)) {
+        return resolved->metadata().deterministic &&
+            resolved->type()->equivalent(*resultType);
+      }
+      return false;
+    };
+    // Spark and Presto expose different signatures for map. Check that the
+    // call we synthesize resolves with the expected result type and metadata.
+    config.callSignatureCheck =
+        [isDeterministic = config.functionDeterminismCheck](
+            const std::string& name, const std::vector<TypePtr>& inputTypes) {
+          if (name == "in") {
+            return isDeterministic(name, inputTypes, BOOLEAN());
+          }
+          if (name == "map" && inputTypes.size() == 2) {
+            return isDeterministic(
+                name, inputTypes, MAP(inputTypes[0], inputTypes[1]));
+          }
+          return false;
+        };
+
+    optimizer::ExpressionOptimizer expressionOptimizer(config, queryCtx);
+    expressionOptimizer.registerRule(
+        std::make_unique<optimizer::EqualChainSwitchToInRule>());
+    if (expressionOptimizer.hasActiveRules()) {
+      optimizedSources = expressionOptimizer.optimize(sources);
       compilationSources = &optimizedSources;
     }
   }

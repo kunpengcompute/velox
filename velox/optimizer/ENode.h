@@ -71,6 +71,9 @@ struct ENode {
   /// Equality comparison for hash-consing.
   bool operator==(const ENode& other) const;
 
+  /// Describe the node and its e-class references for diagnostics.
+  std::string toString() const;
+
   /// Create an ENode from a Velox TypedExpr.
   /// @param expr The typed expression to convert.
   /// @param exprToEClass Mapping from ITypedExpr* to EClassId for child

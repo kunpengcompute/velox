@@ -37,7 +37,7 @@ class ExpressionOptimizer {
       const EGraphConfig& config = EGraphConfig{},
       const core::QueryCtx* queryCtx = nullptr);
 
-  /// False for the default empty pass or a process-wide disabled optimizer.
+  /// Whether a registered rule can run under the current optimizer settings.
   bool hasActiveRules() const;
 
   core::TypedExprPtr optimize(const core::TypedExprPtr& expr);
@@ -52,6 +52,8 @@ class ExpressionOptimizer {
   }
 
  private:
+  bool onlySwitchToInRule() const;
+
   EGraphConfig config_;
   const core::QueryCtx* queryCtx_;
   CostModel costModel_;

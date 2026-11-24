@@ -17,6 +17,7 @@ velox_add_library(
   ENode.cpp
   EClass.cpp
   EGraph.cpp
+  CaseWhenRules.cpp
   CostModel.cpp
   ExpressionOptimizer.cpp
   ExpressionProperties.cpp

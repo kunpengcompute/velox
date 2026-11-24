@@ -40,6 +40,38 @@ ENode::Kind kindFromString(const std::string& name) {
   return ENode::Kind::Call;
 }
 
+const char* enodeKindName(ENode::Kind kind) {
+  switch (kind) {
+    case ENode::Kind::Constant:
+      return "Constant";
+    case ENode::Kind::FieldAccess:
+      return "FieldAccess";
+    case ENode::Kind::Call:
+      return "Call";
+    case ENode::Kind::Switch:
+      return "Switch";
+    case ENode::Kind::If:
+      return "If";
+    case ENode::Kind::And:
+      return "And";
+    case ENode::Kind::Or:
+      return "Or";
+    case ENode::Kind::Cast:
+      return "Cast";
+    case ENode::Kind::Concat:
+      return "Concat";
+    case ENode::Kind::Lambda:
+      return "Lambda";
+    case ENode::Kind::Opaque:
+      return "Opaque";
+    case ENode::Kind::Input:
+      return "Input";
+    case ENode::Kind::Dereference:
+      return "Dereference";
+  }
+  return "Unknown";
+}
+
 } // namespace
 
 size_t ENode::hash() const {
@@ -79,6 +111,29 @@ bool ENode::operator==(const ENode& other) const {
     return false;
   }
   return true;
+}
+
+std::string ENode::toString() const {
+  std::string result = enodeKindName(kind);
+  result += "(";
+  if (!name.empty()) {
+    result += name;
+    if (!children.empty()) {
+      result += ", ";
+    }
+  }
+  for (size_t i = 0; i < children.size(); ++i) {
+    if (i > 0) {
+      result += ", ";
+    }
+    result += "e" + std::to_string(children[i]);
+  }
+  if (constantValue.has_value() && type) {
+    result += ", val=" + constantValue->toJson(type);
+  }
+  result += ")";
+  result += " : " + (type ? type->toString() : "?");
+  return result;
 }
 
 ENode ENode::fromTypedExpr(
