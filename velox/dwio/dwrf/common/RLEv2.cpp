@@ -18,9 +18,39 @@
 #include "velox/dwio/common/SeekableInputStream.h"
 #include "velox/dwio/dwrf/common/Common.h"
 
+#include <atomic>
+
 namespace facebook::velox::dwrf {
 
 using memory::MemoryPool;
+
+/* ---- OmniSubOperator rlev2 seam ---------------------------------------- */
+
+namespace {
+/* Kernel return codes (OMNI_SUBOP_* in the OmniSubOperator library). */
+constexpr int32_t kRlev2Ok = 0;
+constexpr int32_t kRlev2NeedInput = 1;
+
+std::atomic<Rlev2NextBatchHook> rlev2NextBatchHook{nullptr};
+std::atomic<Rlev2SkipHook> rlev2SkipHook{nullptr};
+} // namespace
+
+/* Installed by librlev2_velox_plugin.so via dlsym at Gluten startup
+ * (registerUdf). With no plugin installed both stay null and every new
+ * path is gated off (byte-identical baseline). */
+extern "C" Rlev2NextBatchHook omniSubOpSetRlev2NextBatchHook(
+    Rlev2NextBatchHook hook) {
+  return rlev2NextBatchHook.exchange(hook);
+}
+
+extern "C" Rlev2SkipHook omniSubOpSetRlev2SkipHook(Rlev2SkipHook hook) {
+  return rlev2SkipHook.exchange(hook);
+}
+
+bool rlev2SubOpHooksInstalled() {
+  return rlev2NextBatchHook.load(std::memory_order_acquire) != nullptr &&
+      rlev2SkipHook.load(std::memory_order_acquire) != nullptr;
+}
 
 struct FixedBitSizes {
   enum FBS {
@@ -143,7 +173,9 @@ RleDecoderV2<isSigned>::RleDecoderV2(
       patchMask_(0),
       actualGap_(0),
       unpacked_(pool, 0),
-      unpackedPatch_(pool, 0) {}
+      unpackedPatch_(pool, 0),
+      subopState_(),
+      bulkScratch_(pool, 0) {}
 
 template RleDecoderV2<true>::RleDecoderV2(
     std::unique_ptr<dwio::common::SeekableInputStream> input,
@@ -173,12 +205,36 @@ template void RleDecoderV2<false>::seekToRowGroup(
 
 template <bool isSigned>
 void RleDecoderV2<isSigned>::skipPending() {
-  // simple for now, until perf tests indicate something encoding specific is
-  // needed
-  constexpr int64_t N = 64;
-  int64_t dummy[N];
   auto numValues = this->pendingSkip_;
   this->pendingSkip_ = 0;
+  if (numValues == 0) {
+    return;
+  }
+  if (auto hook = rlev2SkipHook.load(std::memory_order_acquire)) {
+    // OmniSubOperator kernel: encoding-aware skip (blueprint #61
+    // semantics) over the sticky stream state. The window is refilled
+    // from the decoder's own input stream on NEED_INPUT.
+    ensureSubopState();
+    while (numValues > 0) {
+      uint64_t done = 0;
+      const int32_t rc = hook(&subopState_, numValues, &done);
+      if (rc == kRlev2Ok) {
+        numValues -= done;
+        break;
+      }
+      if (rc == kRlev2NeedInput) {
+        numValues -= done;
+        refillSubop();
+        continue;
+      }
+      VELOX_FAIL("rlev2 subop kernel fatal error ", rc);
+    }
+    syncMembersFromSubop();
+    return;
+  }
+  // baseline: decode-and-discard
+  constexpr int64_t N = 64;
+  int64_t dummy[N];
   while (numValues) {
     uint64_t nRead = std::min(N, numValues);
     doNext(dummy, nRead, nullptr);
@@ -623,5 +679,105 @@ int64_t RleDecoderV2<isSigned>::readValue() {
 template int64_t RleDecoderV2<true>::readValue();
 
 template int64_t RleDecoderV2<false>::readValue();
+
+/* ---- OmniSubOperator rlev2 seam: kernel-backed batch decode/skip ------- */
+
+template <bool isSigned>
+void RleDecoderV2<isSigned>::ensureSubopState() {
+  if (this->bufferStart_ != nullptr || this->bufferEnd_ != nullptr) {
+    return; // initialized and no seek since the last kernel call
+  }
+  // First use after construction, or after seekToRowGroup (both leave the
+  // engine window null): (re)initialize the kernel state at a run
+  // boundary (design D4: sticky from stream head / seek).
+  static constexpr uint32_t kSubopScratch = 512 + 31;
+  subopState_ = Rlev2DecodeState();
+  if (unpacked_.size() < kSubopScratch) {
+    unpacked_.resize(kSubopScratch);
+  }
+  if (unpackedPatch_.size() < kSubopScratch) {
+    unpackedPatch_.resize(kSubopScratch);
+  }
+  subopState_.unpacked = unpacked_.data();
+  subopState_.unpacked_patch = unpackedPatch_.data();
+  subopState_.unpacked_capacity = kSubopScratch;
+  subopState_.is_signed = isSigned ? 1 : 0;
+  refillSubop();
+}
+
+template <bool isSigned>
+void RleDecoderV2<isSigned>::refillSubop() {
+  int32_t bufferLength = 0;
+  const void* bufferPointer = nullptr;
+  const bool ret =
+      this->inputStream_->Next(&bufferPointer, &bufferLength);
+  VELOX_CHECK(
+      ret,
+      "bad read in RleDecoderV2 subop refill, ",
+      this->inputStream_->getName());
+  subopState_.buf_start = static_cast<const uint8_t*>(bufferPointer);
+  subopState_.buf_end = subopState_.buf_start + bufferLength;
+}
+
+template <bool isSigned>
+void RleDecoderV2<isSigned>::syncMembersFromSubop() {
+  const Rlev2DecodeState& st = subopState_;
+  type_ = static_cast<EncodingType>(st.type);
+  firstByte_ = st.first_byte;
+  byteSize_ = st.byte_size;
+  bitSize_ = static_cast<uint32_t>(st.bit_size);
+  runLength_ = st.run_length;
+  runRead_ = st.run_read;
+  base_ = st.base_value;
+  curByte_ = static_cast<uint32_t>(st.cur_byte);
+  bitsLeft_ = st.bits_left;
+  this->bufferStart_ = reinterpret_cast<const char*>(st.buf_start);
+  this->bufferEnd_ = reinterpret_cast<const char*>(st.buf_end);
+  firstValue_ = st.first_value;
+  prevValue_ = st.prev_value;
+  deltaBase_ = st.delta_base;
+  patchBitSize_ = st.patch_bit_size;
+  patchMask_ = static_cast<int64_t>(st.patch_mask);
+  curGap_ = st.cur_gap;
+  curPatch_ = static_cast<int64_t>(st.cur_patch);
+  actualGap_ = static_cast<int64_t>(st.actual_gap);
+  patchIdx_ = st.patch_idx;
+  unpackedIdx_ = st.unpacked_idx;
+}
+
+template <bool isSigned>
+uint64_t RleDecoderV2<isSigned>::nextBatch(
+    int64_t* data,
+    int32_t numValues) {
+  auto hook = rlev2NextBatchHook.load(std::memory_order_acquire);
+  VELOX_DCHECK(hook != nullptr, "nextBatch callers must be hook-gated");
+  if (numValues <= 0) {
+    return 0;
+  }
+  ensureSubopState();
+  int32_t total = 0;
+  while (total < numValues) {
+    int32_t done = 0;
+    const int32_t rc =
+        hook(&subopState_, data + total, numValues - total, &done);
+    if (rc == kRlev2Ok) {
+      total += done;
+      VELOX_DCHECK_EQ(total, numValues); // OK serves the full request
+      break;
+    }
+    if (rc == kRlev2NeedInput) {
+      total += done;
+      refillSubop();
+      continue;
+    }
+    VELOX_FAIL("rlev2 subop kernel fatal error ", rc);
+  }
+  syncMembersFromSubop();
+  return static_cast<uint64_t>(total);
+}
+
+template uint64_t RleDecoderV2<true>::nextBatch(int64_t*, int32_t);
+
+template uint64_t RleDecoderV2<false>::nextBatch(int64_t*, int32_t);
 
 } // namespace facebook::velox::dwrf
