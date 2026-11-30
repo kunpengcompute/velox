@@ -201,6 +201,9 @@ class BaseHashTable {
 
   virtual ~BaseHashTable() = default;
 
+  // Optional index adapter; native tables retain their existing implementation.
+  virtual void setTaperEnabled(bool /*enabled*/) {}
+
   virtual HashStringAllocator* stringAllocator() = 0;
 
   /// Populates 'hashes' and 'rows' fields in 'lookup' in preparation for
@@ -389,8 +392,7 @@ class BaseHashTable {
   __attribute__((__no_sanitize__("thread")))
 #endif
 #endif
-  static TagVector
-  loadTags(uint8_t* tags, int64_t tagIndex) {
+  static TagVector loadTags(uint8_t* tags, int64_t tagIndex) {
     // Cannot use xsimd::batch::unaligned here because we need to skip TSAN.
     auto src = tags + tagIndex;
 #if XSIMD_WITH_SSE2
@@ -885,6 +887,9 @@ class HashTable : public BaseHashTable {
   template <bool isJoin, bool isNormalizedKey = false>
   void fullProbe(HashLookup& lookup, ProbeState& state, bool extraCheck);
 
+  // Shared with grouping-table adapters; encoding and hashing stay in Velox.
+  static void populateNormalizedKeys(HashLookup& lookup, int8_t sizeBits);
+
   // Shortcut path for group by with normalized keys.
   void groupNormalizedKeyProbe(HashLookup& lookup);
 
@@ -1096,6 +1101,7 @@ class HashTable : public BaseHashTable {
   bool disableRangeArrayHash_{false};
 
   friend class ProbeState;
+  friend struct HashTableAdapterAccess;
   friend test::HashTableTestHelper<ignoreNullKeys>;
 };
 

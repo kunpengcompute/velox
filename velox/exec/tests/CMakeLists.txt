@@ -117,6 +117,10 @@ add_executable(
     TreeOfLosersTest.cpp
 )
 
+if(VELOX_SUBOP_TAPER_HASHJOIN)
+    target_sources(velox_exec_test PRIVATE SubOpTaperHashJoinTest.cpp)
+endif()
+
 add_test(
     NAME velox_exec_test
     COMMAND velox_exec_test

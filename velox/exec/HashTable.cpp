@@ -509,8 +509,12 @@ constexpr int32_t kPrefetchSize = 64;
 inline uint64_t mixNormalizedKey(uint64_t k, uint8_t bits) {
   return folly::hasher<uint64_t>()(k);
 }
+} // namespace
 
-void populateNormalizedKeys(HashLookup& lookup, int8_t sizeBits) {
+template <bool ignoreNullKeys>
+void HashTable<ignoreNullKeys>::populateNormalizedKeys(
+    HashLookup& lookup,
+    int8_t sizeBits) {
   lookup.normalizedKeys.resize(lookup.rows.back() + 1);
   uint64_t* __restrict hashes = lookup.hashes.data();
   uint64_t* __restrict keys = lookup.normalizedKeys.data();
@@ -531,7 +535,6 @@ void populateNormalizedKeys(HashLookup& lookup, int8_t sizeBits) {
     hashes[row] = mixNormalizedKey(hash, sizeBits);
   }
 }
-} // namespace
 
 template <bool ignoreNullKeys>
 void HashTable<ignoreNullKeys>::groupProbe(
