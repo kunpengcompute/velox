@@ -203,10 +203,13 @@ class RleDecoderV2 : public dwio::common::IntDecoder<isSigned> {
  private:
   /* ---- OmniSubOperator seam helpers (impl in RLEv2.cpp) ---- */
 
-  // (Re)initializes subopState_ at a run boundary: on first use and after
-  // seekToRowGroup (both leave the engine window null). Wires the run
-  // scratch (max run 512 + patch list) and loads the first window.
-  void ensureSubopState();
+  // Packs the engine member state into subopState_ on every kernel entry
+  // (design: assemble per call): native per-value reads and kernel calls
+  // may interleave on one decoder, so the state is packed/synced around
+  // each call instead of being sticky. Also wires the run scratch (max
+  // run 512 + patch list) and loads the first window after construction
+  // or seekToRowGroup (both leave the engine window null).
+  void packMembersIntoSubop();
 
   // Refills the kernel window from the decoder's own input stream.
   void refillSubop();

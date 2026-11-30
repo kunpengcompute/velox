@@ -212,9 +212,10 @@ void RleDecoderV2<isSigned>::skipPending() {
   }
   if (auto hook = rlev2SkipHook.load(std::memory_order_acquire)) {
     // OmniSubOperator kernel: encoding-aware skip (blueprint #61
-    // semantics) over the sticky stream state. The window is refilled
-    // from the decoder's own input stream on NEED_INPUT.
-    ensureSubopState();
+    // semantics). The engine members are packed into the kernel state on
+    // every entry (native per-value reads and kernel calls may
+    // interleave on this decoder) and synced back afterwards.
+    packMembersIntoSubop();
     while (numValues > 0) {
       uint64_t done = 0;
       const int32_t rc = hook(&subopState_, numValues, &done);
@@ -683,26 +684,63 @@ template int64_t RleDecoderV2<false>::readValue();
 /* ---- OmniSubOperator rlev2 seam: kernel-backed batch decode/skip ------- */
 
 template <bool isSigned>
-void RleDecoderV2<isSigned>::ensureSubopState() {
-  if (this->bufferStart_ != nullptr || this->bufferEnd_ != nullptr) {
-    return; // initialized and no seek since the last kernel call
-  }
-  // First use after construction, or after seekToRowGroup (both leave the
-  // engine window null): (re)initialize the kernel state at a run
-  // boundary (design D4: sticky from stream head / seek).
+void RleDecoderV2<isSigned>::packMembersIntoSubop() {
+  // Engine members -> kernel state, on every kernel entry. The velox
+  // decoder and the kernel keep the same incremental run state (run
+  // machine, bit cursor, PATCHED pre-decode), so per-call packing keeps
+  // native per-value reads (readValue/next/doNext) and kernel calls
+  // coherent in both directions. The kernel-private carry fields
+  // (header/value staging, PATCHED pre-decode phase) are zero at every
+  // call boundary: NEED_INPUT is handled inside one seam call, so they
+  // are left untouched here.
   static constexpr uint32_t kSubopScratch = 512 + 31;
-  subopState_ = Rlev2DecodeState();
   if (unpacked_.size() < kSubopScratch) {
     unpacked_.resize(kSubopScratch);
   }
   if (unpackedPatch_.size() < kSubopScratch) {
     unpackedPatch_.resize(kSubopScratch);
   }
-  subopState_.unpacked = unpacked_.data();
-  subopState_.unpacked_patch = unpackedPatch_.data();
-  subopState_.unpacked_capacity = kSubopScratch;
-  subopState_.is_signed = isSigned ? 1 : 0;
-  refillSubop();
+  Rlev2DecodeState& st = subopState_;
+  st.type = static_cast<int32_t>(type_);
+  st.first_byte = firstByte_;
+  st.byte_size = byteSize_;
+  st.bit_size = bitSize_;
+  st.run_length = runLength_;
+  st.run_read = runRead_;
+  st.base_value = base_;
+  st.cur_byte = curByte_;
+  st.bits_left = bitsLeft_;
+  st.first_value = firstValue_;
+  st.prev_value = prevValue_;
+  st.delta_base = deltaBase_;
+  st.patch_bit_size = patchBitSize_;
+  st.patch_mask = static_cast<uint64_t>(patchMask_);
+  st.cur_gap = curGap_;
+  st.cur_patch = static_cast<uint64_t>(curPatch_);
+  st.actual_gap = static_cast<uint64_t>(actualGap_);
+  st.patch_idx = patchIdx_;
+  st.unpacked_idx = unpackedIdx_;
+  st.unpacked = unpacked_.data();
+  st.unpacked_patch = unpackedPatch_.data();
+  st.unpacked_capacity = kSubopScratch;
+  st.is_signed = isSigned ? 1 : 0;
+  // Mid-run PATCHED_BASE: the engine materialized the run payload and
+  // the patch list in the scratch buffers; the list length is the
+  // engine's unpackedPatch_ size. (The patch-list bit width is only
+  // needed while the pre-decode runs, which never spans a call
+  // boundary, so it stays as-is.)
+  if (type_ == PATCHED_BASE && runRead_ != runLength_ &&
+      unpackedPatch_.size() > 0) {
+    st.patch_list_len = static_cast<uint32_t>(unpackedPatch_.size());
+  }
+  if (this->bufferStart_ == nullptr && this->bufferEnd_ == nullptr) {
+    // Fresh decoder or seekToRowGroup: the engine window is unloaded —
+    // load the first block at the (seeked) stream position.
+    refillSubop();
+  } else {
+    st.buf_start = reinterpret_cast<const uint8_t*>(this->bufferStart_);
+    st.buf_end = reinterpret_cast<const uint8_t*>(this->bufferEnd_);
+  }
 }
 
 template <bool isSigned>
@@ -754,7 +792,7 @@ uint64_t RleDecoderV2<isSigned>::nextBatch(
   if (numValues <= 0) {
     return 0;
   }
-  ensureSubopState();
+  packMembersIntoSubop();
   int32_t total = 0;
   while (total < numValues) {
     int32_t done = 0;
