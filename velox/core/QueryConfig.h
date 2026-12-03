@@ -89,6 +89,7 @@ class QueryConfig {
   /// Print before/after trees when the expression optimizer changes them.
   static constexpr const char* kOptimizerDumpChanges = "optimizer.dump_changes";
 
+  /// Rewrite supported equality CASE chains as an IN lookup.
   static constexpr const char* kOptimizerSwitchToInEnabled =
       "optimizer.switch_to_in_enabled";
 
@@ -861,6 +862,10 @@ class QueryConfig {
 
   bool optimizerEnabled() const {
     return get<bool>(kOptimizerEnabled, false);
+  }
+
+  bool optimizerSwitchToInEnabled() const {
+    return get<bool>(kOptimizerSwitchToInEnabled, true);
   }
 
   bool optimizerDumpChanges() const {

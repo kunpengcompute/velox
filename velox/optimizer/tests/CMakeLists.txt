@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Graph invariants, cost extraction and the empty optimizer pipeline.
+# Graph invariants, cost extraction and optimizer rewrites.
 add_executable(
     velox_optimizer_tests
     EGraphTest.cpp
+    CaseWhenRulesTest.cpp
     CostModelGuardWalkTest.cpp
     ExpressionOptimizerTest.cpp
 )
@@ -32,5 +33,16 @@ target_link_libraries(
         GTest::gtest_main
         GTest::gmock
 )
+
+if(VELOX_ENABLE_SPARK_FUNCTIONS)
+    target_sources(velox_optimizer_tests PRIVATE SwitchLookupExecutionTest.cpp)
+    target_link_libraries(
+        velox_optimizer_tests
+        PRIVATE
+            velox_functions_spark
+            velox_functions_test_lib
+            velox_exec_test_lib
+    )
+endif()
 
 add_test(NAME velox_optimizer_tests COMMAND velox_optimizer_tests)

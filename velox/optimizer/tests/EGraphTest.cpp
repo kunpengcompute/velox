@@ -289,6 +289,27 @@ TEST_F(ENodeTest, nullableAndStructuralTypesPreserveHashIdentity) {
       row == ENode(ENode::Kind::Input, ROW({"y"}, {BIGINT()}), "", {}));
 }
 
+TEST_F(ENodeTest, hashAndToStringAreNullTypeSafe) {
+  // A null TypePtr must not crash hash() and prints as "?".
+  ENode node(ENode::Kind::Call, nullptr, "f", {4});
+  EXPECT_NO_THROW(ENodeHash{}(node));
+  const auto s = node.toString();
+  EXPECT_NE(s.find("f"), std::string::npos);
+  EXPECT_NE(s.find("e4"), std::string::npos);
+  EXPECT_NE(s.find("?"), std::string::npos);
+}
+
+TEST_F(ENodeTest, toStringContainsKindNameAndValue) {
+  ENode node(ENode::Kind::Constant, BIGINT(), "", {3});
+  node.constantValue = variant(int64_t(42));
+  const auto s = node.toString();
+  EXPECT_NE(s.find("Constant"), std::string::npos);
+  EXPECT_NE(s.find("e3"), std::string::npos);
+  EXPECT_NE(s.find("42"), std::string::npos);
+  EXPECT_NE(
+      s.find("BIGINT"), std::string::npos); // Type::toString() is uppercase
+}
+
 TEST_F(ENodeTest, fromTypedExprScalarConstant) {
   auto expr = makeConstant(5);
   ENode node = ENode::fromTypedExpr(*expr, {});

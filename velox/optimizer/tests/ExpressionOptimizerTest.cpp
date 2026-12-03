@@ -25,6 +25,7 @@
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/memory/Memory.h"
+#include "velox/optimizer/CaseWhenRules.h"
 #include "velox/optimizer/ExpressionOptimizer.h"
 #include "velox/optimizer/RewriteRule.h"
 #include "velox/optimizer/tests/OptimizerTestConfig.h"
@@ -37,8 +38,11 @@ using namespace facebook::velox::core;
 using namespace facebook::velox::optimizer;
 
 namespace {
-TypedExprPtr equalityCase() {
-  auto subject = std::make_shared<FieldAccessTypedExpr>(VARCHAR(), "x");
+TypedExprPtr equalityCase(
+    TypedExprPtr subject =
+        std::make_shared<FieldAccessTypedExpr>(VARCHAR(), "x"),
+    TypedExprPtr fallback =
+        std::make_shared<ConstantTypedExpr>(VARCHAR(), variant("other"))) {
   std::vector<TypedExprPtr> inputs;
   for (int i = 0; i < 8; ++i) {
     auto literal = std::make_shared<ConstantTypedExpr>(
@@ -48,8 +52,7 @@ TypedExprPtr equalityCase() {
             BOOLEAN(), std::vector<TypedExprPtr>{subject, literal}, "equalto"));
     inputs.push_back(literal);
   }
-  inputs.push_back(
-      std::make_shared<ConstantTypedExpr>(VARCHAR(), variant("other")));
+  inputs.push_back(std::move(fallback));
   return std::make_shared<CallTypedExpr>(
       VARCHAR(), std::move(inputs), "switch");
 }
@@ -329,5 +332,145 @@ TEST(ExpressionOptimizerTest, callbackAndResourceErrorsPropagate) {
       ENode(ENode::Kind::Input, VARCHAR(), "", {0})));
   EXPECT_THROW(
       invalidInputOptimizer.optimize(equalityCase()), VeloxRuntimeError);
+}
+
+TypedExprPtr column(const std::string& name) {
+  return std::make_shared<FieldAccessTypedExpr>(VARCHAR(), name);
+}
+TypedExprPtr call(
+    const std::string& name,
+    std::vector<TypedExprPtr> children,
+    const TypePtr& type = VARCHAR()) {
+  return std::make_shared<CallTypedExpr>(type, std::move(children), name);
+}
+TypedExprPtr lookupCase(
+    TypedExprPtr fallback = column("fallback"),
+    TypedExprPtr subject = column("x")) {
+  return equalityCase(std::move(subject), std::move(fallback));
+}
+
+bool containsCall(const TypedExprPtr& expression, const std::string& name) {
+  if (const auto* node = dynamic_cast<const CallTypedExpr*>(expression.get())) {
+    if (node->name() == name) {
+      return true;
+    }
+  }
+  for (const auto& child : expression->inputs()) {
+    if (containsCall(child, name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+class SwitchToInOptimizerTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    FLAGS_velox_optimizer_enabled = true;
+    memory::MemoryManager::testingSetInstance({});
+    pool_ = memory::memoryManager()->addLeafPool("equalChainPipeline");
+    config_ = testGraphConfig();
+    config_.callSignatureCheck = [](const auto&, const auto&) { return true; };
+    config_.constantArrayFactory =
+        [this](const TypePtr& type, const std::vector<variant>& values) {
+          return std::make_shared<ConstantTypedExpr>(
+              variantArrayToVector(ARRAY(type), values, pool_.get()));
+        };
+  }
+  ExpressionOptimizer makeOptimizer() const {
+    ExpressionOptimizer optimizer(config_);
+    optimizer.registerRule(std::make_unique<EqualChainSwitchToInRule>());
+    return optimizer;
+  }
+
+  gflags::FlagSaver flags_;
+  std::shared_ptr<memory::MemoryPool> pool_;
+  EGraphConfig config_;
+};
+
+TEST_F(SwitchToInOptimizerTest, identityChainIsSelectedThroughPipeline) {
+  const auto expression = lookupCase();
+  auto optimizer = makeOptimizer();
+  const auto result = optimizer.optimize(expression);
+  ASSERT_NE(result, nullptr);
+  EXPECT_TRUE(containsCall(result, "in"));
+  EXPECT_FALSE(containsCall(result, "switch"));
+  EXPECT_EQ(result->type(), expression->type());
+}
+
+TEST_F(SwitchToInOptimizerTest, explicitInputColumnsKeepTheirBinding) {
+  const auto schema = ROW({"x", "fallback"}, {VARCHAR(), VARCHAR()});
+  const auto input = std::make_shared<InputTypedExpr>(schema);
+  const auto subject =
+      std::make_shared<FieldAccessTypedExpr>(VARCHAR(), input, "x");
+  const auto fallback =
+      std::make_shared<FieldAccessTypedExpr>(VARCHAR(), input, "fallback");
+  const auto result = makeOptimizer().optimize(lookupCase(fallback, subject));
+  ASSERT_TRUE(containsCall(result, "in"));
+  const auto* rewritten = dynamic_cast<const CallTypedExpr*>(result.get());
+  ASSERT_NE(rewritten, nullptr);
+  ASSERT_EQ(rewritten->inputs().size(), 3);
+  const auto* field =
+      dynamic_cast<const FieldAccessTypedExpr*>(rewritten->inputs()[1].get());
+  ASSERT_NE(field, nullptr);
+  EXPECT_TRUE(field->isInputColumn());
+  ASSERT_EQ(field->inputs().size(), 1);
+  EXPECT_NE(
+      dynamic_cast<const InputTypedExpr*>(field->inputs()[0].get()), nullptr);
+  EXPECT_EQ(field->inputs()[0]->type(), schema);
+}
+
+TEST_F(SwitchToInOptimizerTest, ruleAndGlobalSwitchDisableRewriting) {
+  const auto expression = lookupCase();
+  config_.switchToInEnabled = false;
+  EXPECT_EQ(makeOptimizer().optimize(expression), expression);
+  config_.switchToInEnabled = true;
+  FLAGS_velox_optimizer_enabled = false;
+  EXPECT_EQ(makeOptimizer().optimize(expression), expression);
+}
+
+TEST_F(SwitchToInOptimizerTest, ordinaryExpressionsAndNullRootsPassThrough) {
+  const auto expression = call("lower", {column("x")});
+  auto optimizer = makeOptimizer();
+  EXPECT_EQ(optimizer.optimize(expression), expression);
+  EXPECT_EQ(optimizer.optimize(nullptr), nullptr);
+  const auto results =
+      optimizer.optimize(std::vector<TypedExprPtr>{expression, nullptr});
+  ASSERT_EQ(results.size(), 2);
+  EXPECT_EQ(results[0], expression);
+  EXPECT_EQ(results[1], nullptr);
+}
+
+TEST_F(SwitchToInOptimizerTest, lambdaAndUnknownMetadataStayOpaque) {
+  const auto expression = lookupCase();
+  const auto lambda = std::make_shared<LambdaTypedExpr>(
+      ROW(std::vector<std::string>{"x"}, std::vector<TypePtr>{VARCHAR()}),
+      expression);
+  EXPECT_EQ(makeOptimizer().optimize(lambda), lambda);
+  config_.functionDeterminismCheck = [](const std::string& name,
+                                        const std::vector<TypePtr>& inputs,
+                                        const TypePtr& result) {
+    return name != "unresolved_udf" &&
+        testFunctionIsDeterministic(name, inputs, result);
+  };
+  const auto unknown = lookupCase(call("unresolved_udf", {}));
+  EXPECT_EQ(makeOptimizer().optimize(unknown), unknown);
+  const auto volatileFallback = lookupCase(call("uuid", {}));
+  EXPECT_EQ(makeOptimizer().optimize(volatileFallback), volatileFallback);
+}
+
+TEST_F(SwitchToInOptimizerTest, nodeOverflowReturnsOriginalExpression) {
+  config_.maxTotalNodes = 3;
+  const auto expression = lookupCase();
+  EXPECT_EQ(makeOptimizer().optimize(expression), expression);
+}
+
+TEST_F(SwitchToInOptimizerTest, missingArrayFactoryCannotProduceInvalidIn) {
+  config_.constantArrayFactory = nullptr;
+  const auto expression = lookupCase();
+  const auto result = makeOptimizer().optimize(expression);
+  ASSERT_NE(result, nullptr);
+  EXPECT_FALSE(containsCall(result, "in"));
+  EXPECT_EQ(result->toString(), expression->toString());
 }
 } // namespace

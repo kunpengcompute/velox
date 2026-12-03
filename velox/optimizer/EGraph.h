@@ -55,6 +55,20 @@ struct EGraphConfig {
   /// Resolved-signature determinism from the embedding compiler. Without a
   /// witness, ordinary calls and their dependent trees remain opaque.
   FunctionDeterminismCheck functionDeterminismCheck;
+
+  /// Whether the equality-chain rewrite is enabled by query configuration.
+  bool switchToInEnabled = true;
+
+  /// Build the constant array argument for the registered IN function using
+  /// the embedding compiler's execution pool.
+  std::function<core::TypedExprPtr(const TypePtr&, const std::vector<variant>&)>
+      constantArrayFactory;
+
+  /// Resolve the exact input signature of a synthesized call. The rewrite
+  /// requires this callback because registries can bind different overloads
+  /// of the same function name.
+  std::function<bool(const std::string&, const std::vector<TypePtr>&)>
+      callSignatureCheck;
 };
 
 /// Stores equivalent expressions using hash-consing and congruence closure.
