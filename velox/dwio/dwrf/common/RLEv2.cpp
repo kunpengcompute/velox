@@ -694,6 +694,14 @@ void RleDecoderV2<isSigned>::packMembersIntoSubop() {
   // call boundary: NEED_INPUT is handled inside one seam call, so they
   // are left untouched here.
   static constexpr uint32_t kSubopScratch = 512 + 31;
+  // Capture the engine's logical patch-list length BEFORE growing the
+  // scratch buffers below: when a mid-run PATCHED_BASE run is handed over
+  // by the native pre-decode, unpackedPatch_.size() is the run's real pl
+  // (1..31). Reading it after the growth would report the scratch size
+  // (543) instead and corrupt patch_list_len, letting the kernel's patch
+  // bound (patch_idx < patch_list_len) run past the real list into stale
+  // scratch entries.
+  const uint64_t enginePatchListLen = unpackedPatch_.size();
   if (unpacked_.size() < kSubopScratch) {
     unpacked_.resize(kSubopScratch);
   }
@@ -726,12 +734,14 @@ void RleDecoderV2<isSigned>::packMembersIntoSubop() {
   st.is_signed = isSigned ? 1 : 0;
   // Mid-run PATCHED_BASE: the engine materialized the run payload and
   // the patch list in the scratch buffers; the list length is the
-  // engine's unpackedPatch_ size. (The patch-list bit width is only
-  // needed while the pre-decode runs, which never spans a call
-  // boundary, so it stays as-is.)
+  // engine's pre-growth unpackedPatch_ size (a real pl is 1..31; a
+  // scratch-sized value means the kernel owns the length and the state
+  // already carries it). (The patch-list bit width is only needed while
+  // the pre-decode runs, which never spans a call boundary, so it stays
+  // as-is.)
   if (type_ == PATCHED_BASE && runRead_ != runLength_ &&
-      unpackedPatch_.size() > 0) {
-    st.patch_list_len = static_cast<uint32_t>(unpackedPatch_.size());
+      enginePatchListLen > 0 && enginePatchListLen <= 31) {
+    st.patch_list_len = static_cast<uint32_t>(enginePatchListLen);
   }
   if (this->bufferStart_ == nullptr && this->bufferEnd_ == nullptr) {
     // Fresh decoder or seekToRowGroup: the engine window is unloaded —
@@ -781,6 +791,17 @@ void RleDecoderV2<isSigned>::syncMembersFromSubop() {
   actualGap_ = static_cast<int64_t>(st.actual_gap);
   patchIdx_ = st.patch_idx;
   unpackedIdx_ = st.unpacked_idx;
+  if (type_ == PATCHED_BASE && runRead_ != runLength_ &&
+      st.patch_list_len > 0 &&
+      unpackedPatch_.size() > st.patch_list_len) {
+    // The kernel pre-decoded this run, so its state owns the true
+    // patch-list length; mirror it into the engine buffer's logical size
+    // so the native mid-run emission's bound (patchIdx_ <
+    // unpackedPatch_.size()) does not run past the real list into stale
+    // scratch entries. Shrink only: pack() keeps the size >= 543 > pl,
+    // and a shrinking resize never touches the entries [0, pl).
+    unpackedPatch_.resize(st.patch_list_len);
+  }
 }
 
 template <bool isSigned>
