@@ -1077,63 +1077,55 @@ void BaseVector::transposeIndicesWithNulls(
     vector_size_t* resultIndices,
     uint64_t* resultNulls) {
 #if defined(__ARM_FEATURE_SVE)
-  // Use SVE for efficient indexed access with predication
-  static_assert(
-      sizeof(vector_size_t) == sizeof(int32_t),
-      "SVE implementation assumes vector_size_t is 32-bit");
-  int32_t i = 0;
+  static_assert(sizeof(vector_size_t) == sizeof(int32_t));
+  const auto* wrapNullBytes = reinterpret_cast<const uint8_t*>(wrapNulls);
 
-  // Main loop: process full vectors
-  int32_t svSize = svcntw();
-  for (; i + svSize <= wrapSize; i += svSize) {
-    // No need for svwhilelt here - full vector
-    svbool_t pg = svptrue_b32();
-
-    // Load wrap indices
-    svint32_t indices = svld1_s32(pg, wrapIndices + i);
-
-    // Gather from baseIndices
-    svint32_t gathered = svld1_gather_s32index_s32(pg, baseIndices, indices);
-
-    // Store results
-    svst1_s32(pg, resultIndices + i, gathered);
-  }
-
-  // Tail handling: process remaining elements
-  if (i < wrapSize) {
-    svbool_t pg = svwhilelt_b32(i, wrapSize);
-
-    // Load wrap indices
-    svint32_t indices = svld1_s32(pg, wrapIndices + i);
-
-    // Gather from baseIndices
-    svint32_t gathered = svld1_gather_s32index_s32(pg, baseIndices, indices);
-
-    // Store results
-    svst1_s32(pg, resultIndices + i, gathered);
-  }
-
-  // Handle nulls separately (simplified for initial SVE support)
-  if (wrapNulls || baseNulls) {
-    for (auto i = 0; i < wrapSize; ++i) {
-      bool isNull = false;
-      if (wrapNulls && bits::isBitNull(wrapNulls, i)) {
-        isNull = true;
-      }
-      if (!isNull) {
-        vector_size_t index = wrapIndices[i];
-        if (baseNulls && bits::isBitNull(baseNulls, index)) {
-          isNull = true;
+  if (resultNulls) {
+    auto* resultNullBytes = reinterpret_cast<uint8_t*>(resultNulls);
+    // Read the original indices before writing potentially aliased results.
+    for (vector_size_t row = 0; row < wrapSize;) {
+      const auto byte = row / 8;
+      const auto count = std::min<vector_size_t>(wrapSize - row, 8);
+      uint8_t nonNulls = wrapNullBytes ? wrapNullBytes[byte] : 0xff;
+      nonNulls &= bits::lowMask(count);
+      if (baseNulls) {
+        auto toCheck = nonNulls;
+        while (toCheck != 0) {
+          const auto bit = __builtin_ctz(static_cast<unsigned>(toCheck));
+          if (bits::isBitNull(baseNulls, wrapIndices[row + bit])) {
+            nonNulls &= ~(1U << bit);
+          }
+          toCheck &= toCheck - 1;
         }
-        // Fix: write baseIndices[index] instead of index
-        resultIndices[i] = baseIndices[index];
-      } else {
-        resultIndices[i] = 0;
       }
-      if (resultNulls) {
-        bits::setNull(resultNulls, i, isNull);
-      }
+      resultNullBytes[byte] = nonNulls;
+      row += count;
     }
+  }
+
+  if (!wrapNulls) {
+    transposeIndices(baseIndices, wrapSize, wrapIndices, resultIndices);
+    return;
+  }
+
+  const vector_size_t svSize = svcntw();
+  const auto lanes = svindex_u32(0, 1);
+  for (vector_size_t row = 0; row < wrapSize;) {
+    const auto count = std::min(wrapSize - row, svSize);
+    const auto active =
+        count == svSize ? svptrue_b32() : svwhilelt_b32(0, count);
+    const auto rows = svadd_n_u32_x(active, lanes, row);
+    const auto nullBytes = svld1ub_gather_u32offset_u32(
+        active, wrapNullBytes, svlsr_n_u32_x(active, rows, 3));
+    const auto shifts = svand_n_u32_x(active, rows, 7);
+    // Outer nulls may contain invalid indices.
+    const auto rowBits = svlsr_u32_x(active, nullBytes, shifts);
+    const auto valid =
+        svcmpne_n_u32(active, svand_n_u32_x(active, rowBits, 1), 0);
+    const auto indices = svld1_s32(valid, wrapIndices + row);
+    const auto values = svld1_gather_s32index_s32(valid, baseIndices, indices);
+    svst1_s32(active, resultIndices + row, values);
+    row += count;
   }
 #elif XSIMD_WITH_AVX2
 

@@ -714,7 +714,7 @@ class TaperHashTableBase : public TaperContainer {
 
   void init(uint32_t lastChunkIdx) {
     auto chunkCapacity = lastChunkIdx + 1;
-    assert(isValidCapacity(chunkCapacity));
+    VELOX_CHECK(isValidCapacity(chunkCapacity), "Invalid Taper chunk capacity");
 
     auto bytesNum = chunkCapacity * sizeof(TaperHashTableChunk);
     const auto numPages = memory::AllocationTraits::numPages(bytesNum);
@@ -765,7 +765,7 @@ class TaperHashTableBase : public TaperContainer {
         p1RehashCollisionCount_++;
       }
 #endif
-      assert(collisionBatch <= getChunksCapacity());
+      VELOX_CHECK_LE(collisionBatch, getChunksCapacity());
       if constexpr (Op == Operation::kSearch) {
         chunkPos = getRehashPos(collisionBatch, chunkPos);
         ++collisionBatch;
@@ -896,7 +896,8 @@ class TaperHashTableBase : public TaperContainer {
         prefetchIdx(emplaceContext_.chunkPositions, idx, curCount);
         // ???????rehash???hash?????num_rows????????????????rehash?????????
         tryEmplaceIdx(emplaceContext_.collisionIndices[idx].pos, idx, [&] {
-          assert(false);
+          VELOX_FAIL(
+              "Unexpected Taper hash table expansion during reinsertion");
         });
       }
     };
@@ -1037,7 +1038,7 @@ class TaperHashTableBase : public TaperContainer {
     while (collisionCount > 0) {
       auto curCount = collisionCount;
       collisionCount = 0;
-      assert(collisionBatch < getChunksCapacity());
+      VELOX_CHECK_LT(collisionBatch, getChunksCapacity());
       collisionBatch++;
       hwpPrefetch(rehashContext_.chunkPositions, curCount);
       for (size_t srcItemIdx = 0; srcItemIdx < curCount; srcItemIdx++) {
