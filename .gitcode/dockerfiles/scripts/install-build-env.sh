@@ -44,12 +44,12 @@ install_gcc_toolset_12() {
   fi
   dnf install -y -q --setopt=install_weak_deps=False gcc-toolset-12-gcc-c++
   local bin=${GCC_TOOLSET_LIB%/lib64}/bin
-  cat > /etc/profile.d/gcc-toolset-12.sh <<EOF
+  cat >/etc/profile.d/gcc-toolset-12.sh <<EOF
 export PATH=${bin}:\$PATH
 export LD_LIBRARY_PATH=${GCC_TOOLSET_LIB}\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}
 export CC=gcc CXX=g++
 EOF
-  echo "${GCC_TOOLSET_LIB}" > /etc/ld.so.conf.d/gcc-toolset-12.conf
+  echo "${GCC_TOOLSET_LIB}" >/etc/ld.so.conf.d/gcc-toolset-12.conf
   ldconfig
   local tool
   for tool in "${bin}"/*; do
@@ -104,16 +104,16 @@ install_velox_dependencies() {
 }
 
 install_maven_3_9_9() {
-    export MAVEN_VERSION="3.9.9"
-    mkdir -p /opt/buildtools && pushd /opt/buildtools
-    wget -q https://repo1.maven.org/maven2/org/apache/maven/apache-maven/${MAVEN_VERSION}/apache-maven-${MAVEN_VERSION}-bin.zip
-    unzip apache-maven-${MAVEN_VERSION}-bin.zip && rm -rf apache-maven-${MAVEN_VERSION}-bin.zip && popd
-    echo "export MAVEN_HOME=/opt/buildtools/apache-maven-${MAVEN_VERSION}" >> /etc/profile
-    echo 'export PATH=$MAVEN_HOME/bin:$PATH' >> /etc/profile
+  export MAVEN_VERSION="3.9.9"
+  mkdir -p /opt/buildtools && pushd /opt/buildtools
+  wget -q https://repo1.maven.org/maven2/org/apache/maven/apache-maven/${MAVEN_VERSION}/apache-maven-${MAVEN_VERSION}-bin.zip
+  unzip apache-maven-${MAVEN_VERSION}-bin.zip && rm -rf apache-maven-${MAVEN_VERSION}-bin.zip && popd
+  echo "export MAVEN_HOME=/opt/buildtools/apache-maven-${MAVEN_VERSION}" >>/etc/profile
+  echo 'export PATH=$MAVEN_HOME/bin:$PATH' >>/etc/profile
 }
 
 setup_maven() {
-    cat > /opt/buildtools/apache-maven-3.9.9/conf/settings.xml << 'EOF'
+  cat >/opt/buildtools/apache-maven-3.9.9/conf/settings.xml <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <settings xmlns="http://maven.apache.org/SETTINGS/1.2.0"
           xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
