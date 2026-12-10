@@ -149,13 +149,6 @@ stages: #阶段，不超过16个阶段，不超过256个job
             with:
               allow-unsafe-pr-checkout: true
               ref: refs/merge-requests/${{ env.pr_id }}/merge
-          - name: install gitleaks
-            run: |
-              cd ${ATOMGIT_WORKSPACE}
-              wget -q https://pytorch-package.obs.cn-north-4.myhuaweicloud.com/pta-codecheck/gitleaks
-              chmod +x gitleaks
-              cd -
-              ln -sf /usr/bin/python3 /usr/local/bin/python
           - name: Configure GitHub proxy
             run: git config --global url."http://git-cdn-service.git-cdn.svc.cluster.local:8000/".insteadOf "https://github.com/"
           - name: pre_commit_tag
