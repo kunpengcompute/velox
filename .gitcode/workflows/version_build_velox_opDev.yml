@@ -1,0 +1,70 @@
+# Copyright (c) Facebook, Inc. and its affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: velox Version Build (opDev)
+
+on:
+  workflow_dispatch:
+    inputs:
+      velox_branch:
+        required: true
+        type: string
+        default: opDev
+  schedule:
+    - cron: 20 8-21 * * 1-6
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  repository: read
+  id-token: write
+
+jobs:
+  JOB_Compile:
+    name: velox Build
+    select: selected_by_default
+    runs-on: [self-hosted, os=euler, arch=arm64, type=pr, flavor=2xlarge]
+    container:
+      image: swr.cn-north-4.myhuaweicloud.com/cloud_boostkit/openeuler_22.03_lts_sp3:velox_arm_01
+    env:
+      BUILD_SCENARIO: version
+      velox_branch: opDev
+      Product_Version: 26.3.RC1
+      module: openEuler22.03
+    steps:
+      - name: checkout_build_scripts
+        uses: checkout
+        with:
+          ref: ${{ env.velox_branch }}
+          path: velox # 脚本以 ${WORKSPACE}/velox 引用源码，目录名需固定
+      - name: build
+        run: |-
+          bash velox/.gitcode/scripts/build.sh package
+      - name: oidc-auth
+        uses: huaweicloud-oidc-auth
+        with:
+          audience: ${{ secrets.BOOSTKIT_OBS_OIDC_TRUST_Nightly }}
+          region: cn-north-4
+          agency_urn: iam::${{ secrets.BOOSTKIT_OBS_IAM_ACCOUNT_Nightly }}:agency:${{ secrets.BOOSTKIT_OBS_OIDC_TRUST_Nightly }}
+          provider_urn: iam::${{ secrets.BOOSTKIT_OBS_IAM_ACCOUNT_Nightly }}:oidcProvider:${{ secrets.BOOSTKIT_OBS_OIDC_TRUST_Nightly }}
+      - name: upload velox artifact
+        id: upload_obs
+        uses: obs-upload
+        with:
+          endpoint: obs.cn-north-4.myhuaweicloud.com
+          bucket: boostkit-bigdata-public
+          artifact-path: output/${{ env.module }}/*.zip*
+          object-prefix: buildcache/velox/${{ env.velox_branch }}/${{ env.module }}/latest/
