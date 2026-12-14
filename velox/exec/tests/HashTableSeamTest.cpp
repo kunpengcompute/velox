@@ -298,7 +298,8 @@ class HashTableSeamTest : public ::testing::Test,
     lookup.rows.clear();
     probeRows.applyToSelected(
         [&](vector_size_t row) { lookup.rows.push_back(row); });
-    lookup.hits.assign(probe->size(), nullptr);
+    // lookup.hits was sized by prepareForJoinProbe's reset(); joinProbe
+    // writes hits[row] for every probed row.
     table.joinProbe(lookup);
 
     const auto offset = container->columnAt(0).offset();
