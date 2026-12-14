@@ -483,6 +483,24 @@ class RowContainer {
   /// fully extracted. It is expected to be installed once at startup (before
   /// tasks run) and must be thread-safe. Built-in behavior is unchanged when
   /// no hook is installed (a single acquire atomic load per batch).
+  ///
+  /// The hook arguments follow the same contract as the built-in loops
+  /// below:
+  /// - The row for the result position 'resultOffset + i' (0 <= i <
+  ///   numRows) is 'rows[rowNumbers[i]]' when 'rowNumbers' is not empty
+  ///   and 'rows[i]' otherwise. When 'rowNumbers' is not empty its size
+  ///   is 'numRows'; positions may repeat and be out of order.
+  /// - A negative 'rowNumbers[i]' or a null row pointer means the result
+  ///   position is null, regardless of 'hasNulls'. When 'hasNulls' is
+  ///   true, the position is also null if 'row[nullByte] & nullMask' is
+  ///   non-zero.
+  /// - The value at 'row + offset' is a StringView. Unless it is inline or
+  ///   stored in one piece, the string is split across several pieces of
+  ///   the HashStringAllocator and must be reassembled, e.g. with
+  ///   'HashStringAllocator::prepareRead' as in 'extractString'.
+  /// - 'result' is already resized to at least 'numRows + resultOffset'.
+  ///   The hook fills positions 'resultOffset' to 'resultOffset + numRows
+  ///   - 1' and leaves all other positions untouched.
   using ExtractStringsBatchHook = bool (*)(
       const char* const* rows,
       folly::Range<const vector_size_t*> rowNumbers,
