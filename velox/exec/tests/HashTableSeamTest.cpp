@@ -26,12 +26,21 @@
 // single DOUBLE keys (double keys cannot be array/normalized-key encoded,
 // so the table lands in HashMode::kHash — the only mode the seam hooks).
 // Hooks are reset to nullptr at the end of every test.
+//
+// innerJoinWithNullProbeKeys (2026-12 keyHasher review) adds the requested
+// kHash inner-join regression: build keys [42.0, 17.0], probe batch
+// [42.0, NULL, 17.0]. prepareForJoinProbe deselects the NULL row before
+// hashing, build placement rehashes the stored rows through the ROW-form
+// hook while the probe hashes through the COLUMN-form hook, and both
+// non-null keys must still hit their build rows.
 
 #include <gtest/gtest.h>
 
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "velox/exec/HashTable.h"
@@ -222,6 +231,88 @@ class HashTableSeamTest : public ::testing::Test,
     return makeRowVector({std::move(keys)});
   }
 
+  RowVectorPtr makeNullableDoubleBatch(
+      const std::vector<std::optional<double>>& keys) {
+    auto keyVector = BaseVector::create<FlatVector<double>>(
+        DOUBLE(), (vector_size_t)keys.size(), pool_.get());
+    for (int32_t i = 0; i < static_cast<int32_t>(keys.size()); ++i) {
+      if (keys[i].has_value()) {
+        keyVector->set(i, *keys[i]);
+      } else {
+        keyVector->setNull(i, true);
+      }
+    }
+    return makeRowVector({std::move(keyVector)});
+  }
+
+  // Inner-join table the way HashBuild creates it for an INNER join:
+  // single DOUBLE key (doubles cannot be array/normalized-key encoded, so
+  // the table lands in kHash — the only mode the seam hooks), duplicates
+  // allowed, no probed flag.
+  std::unique_ptr<HashTable<true>> makeJoinTable() {
+    std::vector<std::unique_ptr<VectorHasher>> hashers;
+    hashers.emplace_back(std::make_unique<VectorHasher>(DOUBLE(), 0));
+    return HashTable<true>::createForJoin(
+        std::move(hashers),
+        {}, // no dependent channels
+        true, // allowDuplicates
+        false, // hasProbedFlag
+        1U << 30, // never cross the parallel-join-build threshold
+        pool_.get());
+  }
+
+  // Drives the engine's inner-join flow at the HashTable level:
+  //  - build: store rows into the table's RowContainer, then finalize with
+  //    prepareJoinTable — the final rehash re-hashes from the STORED rows,
+  //    i.e. through the seam's ROW-form hook (same path as HashBuild);
+  //  - probe: prepareForJoinProbe(decodeAndRemoveNulls=true) deselects
+  //    NULL-key rows and hashes the rest through the COLUMN-form hook,
+  //    then joinProbe fills lookup.hits.
+  // Returns (kept probe row, matched key); nullopt match = no match.
+  std::vector<std::pair<vector_size_t, std::optional<double>>> runJoinCycle(
+      HashTable<true>& table) {
+    // -- build side: [42.0, 17.0] --
+    const RowVectorPtr build = makeNullableDoubleBatch({42.0, 17.0});
+    SelectivityVector buildRows(build->size());
+    auto* container = table.rows();
+    auto& hasher = *table.hashers()[0];
+    hasher.decode(*build->childAt(0)->loadedVector(), buildRows);
+    const auto nextOffset = container->nextOffset();
+    buildRows.applyToSelected([&](vector_size_t row) {
+      char* newRow = container->newRow();
+      if (nextOffset > 0) {
+        *reinterpret_cast<char**>(newRow + nextOffset) = nullptr;
+      }
+      container->store(hasher.decodedVector(), row, newRow, 0);
+    });
+    table.prepareJoinTable({}, BaseHashTable::kNoSpillInputStartPartitionBit);
+    EXPECT_EQ(table.hashMode(), BaseHashTable::HashMode::kHash);
+
+    // -- probe side: [42.0, NULL, 17.0] --
+    const RowVectorPtr probe =
+        makeNullableDoubleBatch({42.0, std::nullopt, 17.0});
+    SelectivityVector probeRows(probe->size());
+    HashLookup lookup(table.hashers());
+    table.prepareForJoinProbe(
+        lookup, probe, probeRows, /*decodeAndRemoveNulls=*/true);
+    lookup.rows.clear();
+    probeRows.applyToSelected(
+        [&](vector_size_t row) { lookup.rows.push_back(row); });
+    lookup.hits.assign(probe->size(), nullptr);
+    table.joinProbe(lookup);
+
+    const auto offset = container->columnAt(0).offset();
+    std::vector<std::pair<vector_size_t, std::optional<double>>> result;
+    for (auto row : lookup.rows) {
+      std::optional<double> matched;
+      if (lookup.hits[row] != nullptr) {
+        matched = *reinterpret_cast<const double*>(lookup.hits[row] + offset);
+      }
+      result.emplace_back(row, matched);
+    }
+    return result;
+  }
+
   // The engine's aggregation flow: fill lookup.rows, hash through
   // prepareForGroupProbe (the seam's column-form call site), then
   // groupProbe. Returns the group row for each input key.
@@ -337,6 +428,46 @@ TEST_F(HashTableSeamTest, pairedRegistrationRejectsMismatchedPair) {
   // State must be unchanged (both hooks null).
   {
     ScopedHooks hooks; // Registers a valid pair and unregisters it.
+  }
+}
+
+// The review's kHash inner-join regression: build keys [42.0, 17.0],
+// probe batch [42.0, NULL, 17.0]. The engine deselects the NULL probe row;
+// both non-null keys must hit their build rows. Under hooks the build side
+// is placed by the ROW-form hook (the final rehash hashes the STORED
+// rows) while the probe hashes through the COLUMN-form hook — the two
+// forms must agree on null handling for the same key to be found at all,
+// and the stubbed result must equal the native run.
+TEST_F(HashTableSeamTest, innerJoinWithNullProbeKeys) {
+  // Native baseline: no hooks registered.
+  std::vector<std::pair<vector_size_t, std::optional<double>>> native;
+  {
+    auto table = makeJoinTable();
+    native = runJoinCycle(*table);
+    // The NULL probe row is deselected; rows 0 and 2 both match.
+    ASSERT_EQ(native.size(), 2);
+    ASSERT_EQ(native[0].first, 0);
+    ASSERT_EQ(native[1].first, 2);
+    ASSERT_TRUE(native[0].second.has_value());
+    ASSERT_TRUE(native[1].second.has_value());
+    EXPECT_DOUBLE_EQ(*native[0].second, 42.0);
+    EXPECT_DOUBLE_EQ(*native[1].second, 17.0);
+  }
+
+  {
+    ScopedHooks hooks;
+    auto table = makeJoinTable();
+    const auto stubbed = runJoinCycle(*table);
+    ASSERT_EQ(stubbed.size(), native.size());
+    for (int32_t i = 0; i < static_cast<int32_t>(native.size()); ++i) {
+      EXPECT_EQ(stubbed[i].first, native[i].first);
+      ASSERT_TRUE(stubbed[i].second.has_value());
+      EXPECT_DOUBLE_EQ(*stubbed[i].second, *native[i].second);
+    }
+    // Build placement rehashed through the row-form hook and the probe
+    // hashed through the column-form hook — both must have fired.
+    EXPECT_GT(gRowCalls, 0);
+    EXPECT_GT(gColumnCalls, 0);
   }
 }
 
