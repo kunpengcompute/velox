@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <atomic>
+
 #include "velox/common/memory/HashStringAllocator.h"
 #include "velox/common/memory/MemoryAllocator.h"
 #include "velox/core/PlanNode.h"
@@ -469,6 +471,55 @@ class RowContainer {
       RowColumn col,
       const BufferPtr& result);
 
+  /// Plugin seam for micro-operator implementations of batch string
+  /// extraction. A dynamically loaded plugin may install a hook with
+  /// 'setExtractStringsBatchHook'; when a hook is installed, the string-column
+  /// branches of 'extractValuesWithNulls'/'extractValuesNoNulls' delegate to
+  /// it and only fall back to the built-in implementation if the hook returns
+  /// false.
+  ///
+  /// The hook receives the rows/rowNumbers and the column layout of the
+  /// string column being extracted and must return true when the rows were
+  /// fully extracted. It is expected to be installed once at startup (before
+  /// tasks run) and must be thread-safe. Built-in behavior is unchanged when
+  /// no hook is installed (a single acquire atomic load per batch).
+  ///
+  /// The hook arguments follow the same contract as the built-in loops
+  /// below:
+  /// - The row for the result position 'resultOffset + i' (0 <= i <
+  ///   numRows) is 'rows[rowNumbers[i]]' when 'rowNumbers' is not empty
+  ///   and 'rows[i]' otherwise. When 'rowNumbers' is not empty its size
+  ///   is 'numRows'; positions may repeat and be out of order.
+  /// - A negative 'rowNumbers[i]' or a null row pointer means the result
+  ///   position is null, regardless of 'hasNulls'. When 'hasNulls' is
+  ///   true, the position is also null if 'row[nullByte] & nullMask' is
+  ///   non-zero.
+  /// - The value at 'row + offset' is a StringView. Unless it is inline or
+  ///   stored in one piece, the string is split across several pieces of
+  ///   the HashStringAllocator and must be reassembled, e.g. with
+  ///   'HashStringAllocator::prepareRead' as in 'extractString'.
+  /// - 'result' is already resized to at least 'numRows + resultOffset'.
+  ///   The hook fills positions 'resultOffset' to 'resultOffset + numRows
+  ///   - 1' and leaves all other positions untouched.
+  using ExtractStringsBatchHook = bool (*)(
+      const char* const* rows,
+      folly::Range<const vector_size_t*> rowNumbers,
+      int32_t numRows,
+      int32_t offset,
+      int32_t nullByte,
+      uint8_t nullMask,
+      int32_t resultOffset,
+      FlatVector<StringView>* result,
+      bool hasNulls);
+
+  /// Returns the currently installed hook, or nullptr.
+  static ExtractStringsBatchHook extractStringsBatchHook();
+
+  /// Installs (or clears, when 'hook' is nullptr) the micro-operator hook.
+  /// Returns the previously installed hook.
+  static ExtractStringsBatchHook setExtractStringsBatchHook(
+      ExtractStringsBatchHook hook);
+
   /// Copies the values at 'columnIndex' into 'result' for the 'numRows' rows
   /// pointed to by 'rows'. If an entry in 'rows' is null, sets corresponding
   /// row in 'result' to null.
@@ -581,8 +632,7 @@ class RowContainer {
   __attribute__((__no_sanitize__("thread")))
 #endif
 #endif
-  int32_t
-  listRows(
+  int32_t listRows(
       RowContainerIterator* iter,
       int32_t maxRows,
       uint64_t maxBytes,
@@ -676,8 +726,7 @@ class RowContainer {
   __attribute__((__no_sanitize__("thread")))
 #endif
 #endif
-  void
-  setProbedFlag(char** rows, int32_t numRows);
+  void setProbedFlag(char** rows, int32_t numRows);
 
   /// Returns true if 'row' at 'column' equals the value at 'index' in
   /// 'decoded'. 'mayHaveNulls' specifies if nulls need to be checked. This is a
@@ -1108,6 +1157,23 @@ class RowContainer {
     auto maxRows = numRows + resultOffset;
     VELOX_DCHECK_LE(maxRows, result->size());
 
+    if constexpr (std::is_same_v<T, StringView>) {
+      if (auto* hook = extractStringsBatchHook()) {
+        if (hook(
+                rows,
+                rowNumbers,
+                numRows,
+                offset,
+                nullByte,
+                nullMask,
+                resultOffset,
+                result,
+                true)) {
+          return;
+        }
+      }
+    }
+
     BufferPtr& nullBuffer = result->mutableNulls(maxRows);
     auto nulls = nullBuffer->asMutable<uint64_t>();
     BufferPtr valuesBuffer = result->mutableValues(maxRows);
@@ -1144,6 +1210,24 @@ class RowContainer {
       FlatVector<T>* result) {
     auto maxRows = numRows + resultOffset;
     VELOX_DCHECK_LE(maxRows, result->size());
+
+    if constexpr (std::is_same_v<T, StringView>) {
+      if (auto* hook = extractStringsBatchHook()) {
+        if (hook(
+                rows,
+                rowNumbers,
+                numRows,
+                offset,
+                0,
+                0,
+                resultOffset,
+                result,
+                false)) {
+          return;
+        }
+      }
+    }
+
     BufferPtr valuesBuffer = result->mutableValues(maxRows);
     [[maybe_unused]] auto values = valuesBuffer->asMutableRange<T>();
     for (int32_t i = 0; i < numRows; ++i) {

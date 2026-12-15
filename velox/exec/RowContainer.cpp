@@ -44,8 +44,7 @@ static int32_t typeKindSize(TypeKind kind) {
 __attribute__((__no_sanitize__("thread")))
 #endif
 #endif
-inline void
-setBit(char* bits, uint32_t idx) {
+inline void setBit(char* bits, uint32_t idx) {
   auto bitsAs8Bit = reinterpret_cast<uint8_t*>(bits);
   bitsAs8Bit[idx / 8] |= (1 << (idx % 8));
 }
@@ -848,6 +847,27 @@ void RowContainer::extractString(
       HashStringAllocator::headerOf(value.data()));
   stream->readBytes(rawBuffer, value.size());
   values->setNoCopy(index, StringView(rawBuffer, value.size()));
+}
+
+namespace {
+
+// Micro-operator plugin seam storage (see RowContainer.h). Written once at
+// plugin load, read once per string column batch extraction.
+std::atomic<RowContainer::ExtractStringsBatchHook>
+    extractStringsBatchHookStorage{nullptr};
+
+} // namespace
+
+// static
+RowContainer::ExtractStringsBatchHook RowContainer::extractStringsBatchHook() {
+  return extractStringsBatchHookStorage.load(std::memory_order_acquire);
+}
+
+// static
+RowContainer::ExtractStringsBatchHook RowContainer::setExtractStringsBatchHook(
+    ExtractStringsBatchHook hook) {
+  return extractStringsBatchHookStorage.exchange(
+      hook, std::memory_order_acq_rel);
 }
 
 void RowContainer::storeComplexType(
