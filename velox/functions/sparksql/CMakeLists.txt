@@ -21,15 +21,19 @@ velox_add_library(
   ConcatWs.cpp
   DecimalArithmetic.cpp
   DecimalCompare.cpp
+  FusedMd5ConcatWs.cpp
   Hash.cpp
   In.cpp
   LeastGreatest.cpp
   MakeTimestamp.cpp
   Map.cpp
+  Md5Hook.cpp
+  Md5VectorFunction.cpp
   RegexFunctions.cpp
   Size.cpp
   String.cpp
-  UnscaledValueFunction.cpp)
+  UnscaledValueFunction.cpp
+)
 
 velox_link_libraries(
   velox_functions_spark_impl
@@ -38,27 +42,30 @@ velox_link_libraries(
   velox_functions_spark_specialforms
   velox_functions_util
   Folly::folly
-  simdjson::simdjson)
+  simdjson::simdjson
+)
 
 if(NOT VELOX_MONO_LIBRARY)
-  set_property(TARGET velox_functions_spark_impl PROPERTY JOB_POOL_COMPILE
-                                                          high_memory_pool)
+    set_property(
+        TARGET velox_functions_spark_impl
+        PROPERTY JOB_POOL_COMPILE high_memory_pool
+    )
 endif()
 
 add_subdirectory(window)
 
 if(${VELOX_ENABLE_AGGREGATES})
-  add_subdirectory(aggregates)
+    add_subdirectory(aggregates)
 endif()
 
 if(${VELOX_BUILD_TESTING})
-  add_subdirectory(tests)
-  add_subdirectory(coverage)
-  add_subdirectory(fuzzer)
+    add_subdirectory(tests)
+    add_subdirectory(coverage)
+    add_subdirectory(fuzzer)
 endif()
 
 if(${VELOX_ENABLE_BENCHMARKS})
-  add_subdirectory(benchmarks)
+    add_subdirectory(benchmarks)
 endif()
 
 add_subdirectory(registration)
