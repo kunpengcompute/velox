@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 
-#include "velox/exec/HashTable.h"
+#include <atomic>
+
 #include "velox/common/base/AsyncSource.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/Portability.h"
@@ -22,12 +23,96 @@
 #include "velox/common/process/ProcessBase.h"
 #include "velox/common/process/TraceContext.h"
 #include "velox/common/testutil/TestValue.h"
+#include "velox/exec/HashTable.h"
 #include "velox/exec/OperatorUtils.h"
 #include "velox/vector/VectorTypeUtils.h"
 
 using facebook::velox::common::testutil::TestValue;
 
 namespace facebook::velox::exec {
+
+// ---------------------------------------------------------------------------
+// OmniSubOperator keyHasher micro-operator seam hooks.
+// These are neutral seams: a function pointer + setter, ~20 lines total.
+// The plugin registers at startup via registerUdf(); when no plugin is
+// loaded, behavior is identical to before (zero-overhead).
+// ---------------------------------------------------------------------------
+
+using HashKeysHook = bool (*)(
+    const std::vector<std::unique_ptr<VectorHasher>>& hashers,
+    const SelectivityVector& rows,
+    uint64_t algo_tag,
+    uint64_t* hashes);
+
+using RowKeysHook = bool (*)(
+    char* const* rows,
+    int64_t numRows,
+    const RowContainer* container,
+    int32_t numKeys,
+    uint64_t algo_tag,
+    uint64_t* hashes);
+
+// Algorithm tag passed to the hooks. Values are part of the seam ABI:
+// the plugin and the engine must agree on their meaning. kXXH3 selects
+// the micro-operator's XXH3 kernel.
+enum class KeyHashAlgo : uint64_t {
+  kXXH3 = 0,
+};
+
+namespace {
+std::atomic<HashKeysHook> hashKeysHook{nullptr};
+std::atomic<RowKeysHook> rowKeysHook{nullptr};
+} // namespace
+
+HashKeysHook setHashKeysHook(HashKeysHook hook) {
+  return hashKeysHook.exchange(hook, std::memory_order_acq_rel);
+}
+
+RowKeysHook setRowKeysHook(RowKeysHook hook) {
+  return rowKeysHook.exchange(hook, std::memory_order_acq_rel);
+}
+
+// Stable-name extern "C" wrappers so the plugin can resolve the setters
+// via dlsym without depending on C++ mangled names.
+extern "C" {
+void omniSubOpSetHashKeysHook(HashKeysHook hook) {
+  setHashKeysHook(hook);
+}
+void omniSubOpSetRowKeysHook(RowKeysHook hook) {
+  setRowKeysHook(hook);
+}
+
+// Paired registration: the build (row-form) and probe (column-form) hooks
+// must be installed together. Registering only one side would let the
+// engine hash with the micro-operator on that side while the other side
+// falls back to native velox hashing — the same key would get different
+// hashes on build and probe, silently corrupting aggregation/join results.
+// Rejects mixed null/non-null pairs and leaves the previous state intact.
+// Returns 0 on success, -1 on a mismatched pair.
+int32_t omniSubOpSetHashKeysHooks(
+    HashKeysHook hashHook,
+    RowKeysHook rowHook,
+    HashKeysHook* prevHash,
+    RowKeysHook* prevRow) {
+  if ((hashHook == nullptr) != (rowHook == nullptr)) {
+    return -1;
+  }
+  const HashKeysHook previousHash = setHashKeysHook(hashHook);
+  const RowKeysHook previousRow = setRowKeysHook(rowHook);
+  if (prevHash != nullptr) {
+    *prevHash = previousHash;
+  }
+  if (prevRow != nullptr) {
+    *prevRow = previousRow;
+  }
+  return 0;
+}
+}
+
+// ---------------------------------------------------------------------------
+// End OmniSubOperator seam hooks.
+// ---------------------------------------------------------------------------
+
 // static
 std::string BaseHashTable::modeString(HashMode mode) {
   switch (mode) {
@@ -803,6 +888,25 @@ bool HashTable<ignoreNullKeys>::hashRows(
     return true;
   }
 
+  // OmniSubOperator keyHasher micro-operator seam: try row-form hook.
+  // If hook handles all hashes, skip the per-column loop entirely.
+  // Raw pointer + count across the seam boundary (opDev-style, cf.
+  // xxhashRowKeysBatch): keeps folly::Range out of the function-pointer
+  // type and the plugin ABI.
+  if (hashMode_ == HashMode::kHash) {
+    if (auto hook = rowKeysHook.load(std::memory_order_acquire)) {
+      if (hook(
+              rows.data(),
+              (int64_t)rows.size(),
+              rows_.get(),
+              (int32_t)hashers_.size(),
+              static_cast<uint64_t>(KeyHashAlgo::kXXH3),
+              hashes.data())) {
+        return true;
+      }
+    }
+  }
+
   for (int32_t i = 0; i < hashers_.size(); ++i) {
     auto& hasher = hashers_[i];
     if (hashMode_ == HashMode::kHash) {
@@ -938,11 +1042,12 @@ void HashTable<ignoreNullKeys>::parallelJoinBuild() {
   // The parallel table partitioning step.
   for (auto i = 0; i < numPartitions; ++i) {
     auto* table = getTable(i);
-    partitionSteps.push_back(std::make_shared<AsyncSource<bool>>(
-        [this, table, rawRowPartitions = rowPartitions[i].get()]() {
-          partitionRows(*table, *rawRowPartitions);
-          return std::make_unique<bool>(true);
-        }));
+    partitionSteps.push_back(
+        std::make_shared<AsyncSource<bool>>(
+            [this, table, rawRowPartitions = rowPartitions[i].get()]() {
+              partitionRows(*table, *rawRowPartitions);
+              return std::make_unique<bool>(true);
+            }));
     VELOX_CHECK(!partitionSteps.empty());
     buildExecutor_->add([driverCtx, step = partitionSteps.back()]() {
       ScopedDriverThreadContext scopedDriverThreadContext(driverCtx);
@@ -965,11 +1070,12 @@ void HashTable<ignoreNullKeys>::parallelJoinBuild() {
   }
   std::vector<std::vector<char*>> overflowPerPartition(numPartitions);
   for (auto i = 0; i < numPartitions; ++i) {
-    buildSteps.push_back(std::make_shared<AsyncSource<bool>>(
-        [this, i, &overflowPerPartition, &rowPartitions]() {
-          buildJoinPartition(i, rowPartitions, overflowPerPartition[i]);
-          return std::make_unique<bool>(true);
-        }));
+    buildSteps.push_back(
+        std::make_shared<AsyncSource<bool>>(
+            [this, i, &overflowPerPartition, &rowPartitions]() {
+              buildJoinPartition(i, rowPartitions, overflowPerPartition[i]);
+              return std::make_unique<bool>(true);
+            }));
     VELOX_CHECK(!buildSteps.empty());
     buildExecutor_->add([driverCtx, step = buildSteps.back()]() {
       ScopedDriverThreadContext scopedDriverThreadContext(driverCtx);
@@ -1749,8 +1855,9 @@ void HashTable<ignoreNullKeys>::prepareJoinTable(
   buildExecutor_ = executor;
   otherTables_.reserve(tables.size());
   for (auto& table : tables) {
-    otherTables_.emplace_back(std::unique_ptr<HashTable<ignoreNullKeys>>(
-        dynamic_cast<HashTable<ignoreNullKeys>*>(table.release())));
+    otherTables_.emplace_back(
+        std::unique_ptr<HashTable<ignoreNullKeys>>(
+            dynamic_cast<HashTable<ignoreNullKeys>*>(table.release())));
   }
 
   // If there are multiple tables, we need to merge the 'columnHasNulls' flags
@@ -2073,6 +2180,22 @@ void HashTable<ignoreNullKeys>::erase(folly::Range<char**> rows) {
   raw_vector<uint64_t> hashes;
   hashes.resize(numRows);
 
+  // OmniSubOperator keyHasher micro-operator seam: try row-form hook.
+  if (hashMode_ == HashMode::kHash) {
+    if (auto hook = rowKeysHook.load(std::memory_order_acquire)) {
+      if (hook(
+              rows.data(),
+              (int64_t)rows.size(),
+              rows_.get(),
+              (int32_t)hashers_.size(),
+              static_cast<uint64_t>(KeyHashAlgo::kXXH3),
+              hashes.data())) {
+        eraseWithHashes(rows, hashes.data());
+        return;
+      }
+    }
+  }
+
   for (int32_t i = 0; i < hashers_.size(); ++i) {
     auto& hasher = hashers_[i];
     if (hashMode_ == HashMode::kHash) {
@@ -2218,14 +2341,28 @@ void HashTable<ignoreNullKeys>::prepareForGroupProbe(
 
   bool rehash = false;
   const auto mode = hashMode();
-  for (auto i = 0; i < hashers.size(); ++i) {
-    auto& hasher = hashers[i];
-    if (mode != BaseHashTable::HashMode::kHash) {
-      if (!hasher->computeValueIds(rows, lookup.hashes)) {
-        rehash = true;
+  // OmniSubOperator keyHasher micro-operator seam: try hook before loop.
+  // If hook handles all hashes, skip the per-column loop entirely.
+  bool hashHooked = false;
+  if (mode == BaseHashTable::HashMode::kHash) {
+    if (auto hook = hashKeysHook.load(std::memory_order_acquire)) {
+      hashHooked = hook(
+          hashers,
+          rows,
+          static_cast<uint64_t>(KeyHashAlgo::kXXH3),
+          lookup.hashes.data());
+    }
+  }
+  if (!hashHooked) {
+    for (auto i = 0; i < hashers.size(); ++i) {
+      auto& hasher = hashers[i];
+      if (mode != BaseHashTable::HashMode::kHash) {
+        if (!hasher->computeValueIds(rows, lookup.hashes)) {
+          rehash = true;
+        }
+      } else {
+        hasher->hash(rows, i > 0, lookup.hashes);
       }
-    } else {
-      hasher->hash(rows, i > 0, lookup.hashes);
     }
   }
 
@@ -2263,14 +2400,27 @@ void HashTable<ignoreNullKeys>::prepareForJoinProbe(
   lookup.reset(rows.end());
 
   const auto mode = hashMode();
-  for (auto i = 0; i < hashers.size(); ++i) {
-    auto& hasher = hashers[i];
-    if (mode != BaseHashTable::HashMode::kHash) {
-      auto& key = input->childAt(hasher->channel());
-      hashers_[i]->lookupValueIds(
-          *key, rows, lookup.scratchMemory, lookup.hashes);
-    } else {
-      hasher->hash(rows, i > 0, lookup.hashes);
+  // OmniSubOperator keyHasher micro-operator seam: try hook before loop.
+  bool hashHooked = false;
+  if (mode == BaseHashTable::HashMode::kHash) {
+    if (auto hook = hashKeysHook.load(std::memory_order_acquire)) {
+      hashHooked = hook(
+          hashers,
+          rows,
+          static_cast<uint64_t>(KeyHashAlgo::kXXH3),
+          lookup.hashes.data());
+    }
+  }
+  if (!hashHooked) {
+    for (auto i = 0; i < hashers.size(); ++i) {
+      auto& hasher = hashers[i];
+      if (mode != BaseHashTable::HashMode::kHash) {
+        auto& key = input->childAt(hasher->channel());
+        hashers_[i]->lookupValueIds(
+            *key, rows, lookup.scratchMemory, lookup.hashes);
+      } else {
+        hasher->hash(rows, i > 0, lookup.hashes);
+      }
     }
   }
 
