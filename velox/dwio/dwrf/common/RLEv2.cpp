@@ -220,6 +220,11 @@ void RleDecoderV2<isSigned>::skipPending() {
       uint64_t done = 0;
       const int32_t rc = hook(&subopState_, numValues, &done);
       if (rc == kRlev2Ok) {
+        // Kernel contract: OK skips the full request. A short skip would
+        // advance the row cursor past the stream cursor and silently
+        // shift every later value of this column, so keep this check in
+        // release builds too.
+        VELOX_CHECK_EQ(done, numValues);
         numValues -= done;
         break;
       }
@@ -757,8 +762,7 @@ template <bool isSigned>
 void RleDecoderV2<isSigned>::refillSubop() {
   int32_t bufferLength = 0;
   const void* bufferPointer = nullptr;
-  const bool ret =
-      this->inputStream_->Next(&bufferPointer, &bufferLength);
+  const bool ret = this->inputStream_->Next(&bufferPointer, &bufferLength);
   VELOX_CHECK(
       ret,
       "bad read in RleDecoderV2 subop refill, ",
@@ -792,8 +796,7 @@ void RleDecoderV2<isSigned>::syncMembersFromSubop() {
   patchIdx_ = st.patch_idx;
   unpackedIdx_ = st.unpacked_idx;
   if (type_ == PATCHED_BASE && runRead_ != runLength_ &&
-      st.patch_list_len > 0 &&
-      unpackedPatch_.size() > st.patch_list_len) {
+      st.patch_list_len > 0 && unpackedPatch_.size() > st.patch_list_len) {
     // The kernel pre-decoded this run, so its state owns the true
     // patch-list length; mirror it into the engine buffer's logical size
     // so the native mid-run emission's bound (patchIdx_ <
@@ -805,9 +808,7 @@ void RleDecoderV2<isSigned>::syncMembersFromSubop() {
 }
 
 template <bool isSigned>
-uint64_t RleDecoderV2<isSigned>::nextBatch(
-    int64_t* data,
-    int32_t numValues) {
+uint64_t RleDecoderV2<isSigned>::nextBatch(int64_t* data, int32_t numValues) {
   auto hook = rlev2NextBatchHook.load(std::memory_order_acquire);
   VELOX_DCHECK(hook != nullptr, "nextBatch callers must be hook-gated");
   if (numValues <= 0) {
@@ -821,7 +822,11 @@ uint64_t RleDecoderV2<isSigned>::nextBatch(
         hook(&subopState_, data + total, numValues - total, &done);
     if (rc == kRlev2Ok) {
       total += done;
-      VELOX_DCHECK_EQ(total, numValues); // OK serves the full request
+      // Kernel contract: OK serves the full request. A short read would
+      // leave the caller's buffer holding stale scratch values and
+      // surface as silently wrong query results, so keep this check in
+      // release builds too.
+      VELOX_CHECK_EQ(total, numValues);
       break;
     }
     if (rc == kRlev2NeedInput) {

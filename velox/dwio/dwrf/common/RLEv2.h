@@ -90,11 +90,8 @@ struct Rlev2DecodeState {
   uint32_t reserved;
 };
 
-using Rlev2NextBatchHook = int32_t (*)(
-    Rlev2DecodeState*,
-    int64_t*,
-    int32_t,
-    int32_t*);
+using Rlev2NextBatchHook =
+    int32_t (*)(Rlev2DecodeState*, int64_t*, int32_t, int32_t*);
 using Rlev2SkipHook = int32_t (*)(Rlev2DecodeState*, uint64_t, uint64_t*);
 
 /* True when the plugin installed the hooks. */
@@ -231,8 +228,7 @@ class RleDecoderV2 : public dwio::common::IntDecoder<isSigned> {
   /// shared kernel; without it this loop is not taken at all).
   template <bool hasNulls, typename Visitor>
   bool useBatchRead(Visitor& visitor) {
-    return Visitor::dense && rlev2SubOpHooksInstalled() &&
-        process::hasSimd() &&
+    return Visitor::dense && rlev2SubOpHooksInstalled() && process::hasSimd() &&
         !std::is_same_v<typename Visitor::DataType, int128_t> &&
         Visitor::FilterType::deterministic;
   }
@@ -305,23 +301,16 @@ class RleDecoderV2 : public dwio::common::IntDecoder<isSigned> {
         // contiguous non-null run spans multiple RLE runs.
         nextBatch(buf, numValues);
         for (int32_t i = 0; i < numValues; ++i) {
+          // useBatchRead only admits dense visitors with deterministic
+          // filters, and ColumnVisitor::process returns 0 for that
+          // combination (every decoded value is consumed in row order), so
+          // a non-zero toSkip here would mean the batch and row cursors
+          // have diverged. Assert rather than silently skip.
           toSkip = visitor.process(static_cast<T>(buf[i]), atEnd);
+          VELOX_DCHECK_EQ(toSkip, 0);
           ++current;
-          if (toSkip) {
-            // For dense rows toSkip is normally 0 (adjacent rows). If
-            // non-zero (e.g. filter dropped trailing rows), the remaining
-            // pre-decoded values are at wrong decoder positions, so skip
-            // the gap and break to re-enter single-value mode. The skipped
-            // decoder values were NOT pre-decoded (nextBatch decoded
-            // exactly numValues), so the gap skip is correct.
-            this->template skip<hasNulls>(toSkip, current, nulls);
-            current += toSkip;
-          }
           if (atEnd) {
             return;
-          }
-          if (toSkip) {
-            break; // re-enter loop; remaining buffered values are discarded
           }
         }
       } else {
