@@ -21,11 +21,21 @@
 #include "velox/exec/OperatorUtils.h"
 #include "velox/exec/Task.h"
 #include "velox/expression/FieldReference.h"
+#ifdef VELOX_SUBOP_TAPER_HASHJOIN
+#include "adapters/velox/TaperHashTable.h"
+#endif
 
 using facebook::velox::common::testutil::TestValue;
 
 namespace facebook::velox::exec {
 namespace {
+#ifdef VELOX_SUBOP_TAPER_HASHJOIN
+template <bool ignoreNullKeys>
+using JoinHashTable = omni::subop::velox::TaperJoinHashTable<ignoreNullKeys>;
+#else
+template <bool ignoreNullKeys>
+using JoinHashTable = HashTable<ignoreNullKeys>;
+#endif
 // Map HashBuild 'state' to the corresponding driver blocking reason.
 BlockingReason fromStateToBlockingReason(HashBuild::State state) {
   switch (state) {
@@ -135,7 +145,7 @@ void HashBuild::setupTable() {
   if (joinNode_->isRightJoin() || joinNode_->isFullJoin() ||
       joinNode_->isRightSemiProjectJoin()) {
     // Do not ignore null keys.
-    table_ = HashTable<false>::createForJoin(
+    table_ = JoinHashTable<false>::createForJoin(
         std::move(keyHashers),
         dependentTypes,
         true, // allowDuplicates
@@ -155,7 +165,7 @@ void HashBuild::setupTable() {
     if (isLeftNullAwareJoinWithFilter(joinNode_)) {
       // We need to check null key rows in build side in case of null-aware anti
       // or left semi project join with filter set.
-      table_ = HashTable<false>::createForJoin(
+      table_ = JoinHashTable<false>::createForJoin(
           std::move(keyHashers),
           dependentTypes,
           !dropDuplicates, // allowDuplicates
@@ -166,7 +176,7 @@ void HashBuild::setupTable() {
           pool());
     } else {
       // Ignore null keys
-      table_ = HashTable<true>::createForJoin(
+      table_ = JoinHashTable<true>::createForJoin(
           std::move(keyHashers),
           dependentTypes,
           !dropDuplicates, // allowDuplicates
@@ -739,6 +749,11 @@ bool HashBuild::finishHashBuild() {
     // finished the merged table build.
     pool()->release();
   };
+
+#ifdef VELOX_SUBOP_TAPER_HASHJOIN
+  // Match the embedded Taper Join's multi-driver fallback.
+  table_->setTaperEnabled(operatorCtx_->task()->numTotalDrivers() <= 2);
+#endif
 
   // TODO: Re-enable parallel join build with spilling triggered after
   //  https://github.com/facebookincubator/velox/issues/3567 is fixed.

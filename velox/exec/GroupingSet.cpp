@@ -16,6 +16,9 @@
 #include "velox/exec/GroupingSet.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/exec/Task.h"
+#ifdef VELOX_SUBOP_TAPER_HASHAGG
+#include "adapters/velox/TaperHashTable.h"
+#endif
 
 using facebook::velox::common::testutil::TestValue;
 
@@ -372,6 +375,15 @@ std::vector<Accumulator> GroupingSet::accumulators(bool excludeToIntermediate) {
 }
 
 void GroupingSet::createHashTable() {
+#ifdef VELOX_SUBOP_TAPER_HASHAGG
+  if (ignoreNullKeys_) {
+    table_ = omni::subop::velox::CreateTaperHashAgg<true>(
+        std::move(hashers_), accumulators(false), &pool_);
+  } else {
+    table_ = omni::subop::velox::CreateTaperHashAgg<false>(
+        std::move(hashers_), accumulators(false), &pool_);
+  }
+#else
   if (ignoreNullKeys_) {
     table_ = HashTable<true>::createForAggregation(
         std::move(hashers_), accumulators(false), &pool_);
@@ -379,6 +391,8 @@ void GroupingSet::createHashTable() {
     table_ = HashTable<false>::createForAggregation(
         std::move(hashers_), accumulators(false), &pool_);
   }
+
+#endif // VELOX_SUBOP_TAPER_HASHAGG
 
   RowContainer& rows = *table_->rows();
   initializeAggregates(aggregates_, rows, false);
@@ -1419,8 +1433,9 @@ void GroupingSet::toIntermediate(
         &aggregateVector);
   }
   if (intermediateRows_) {
-    intermediateRows_->eraseRows(folly::Range<char**>(
-        intermediateGroups_.data(), intermediateGroups_.size()));
+    intermediateRows_->eraseRows(
+        folly::Range<char**>(
+            intermediateGroups_.data(), intermediateGroups_.size()));
   }
 
   // It's unnecessary to call function->clear() to reset the internal states of
