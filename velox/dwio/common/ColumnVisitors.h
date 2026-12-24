@@ -153,6 +153,11 @@ class ColumnVisitor {
   using DataType = T;
   static constexpr bool dense = isDense;
   static constexpr bool kHasBulkPath = true;
+  // Visitor can be fed by a decoder-side bulk read that decodes whole runs
+  // into the output buffer (see RleDecoderV2::bulkReadDense). Only direct
+  // column visitors implement the matching value/filter conventions; the
+  // dictionary visitors keep using the per-value loops.
+  static constexpr bool kSupportsDecoderBulkRead = false;
   static constexpr bool kHasFilter =
       !std::is_same_v<FilterType, velox::common::AlwaysTrue>;
   static constexpr bool kHasHook = !std::is_same_v<HookType, NoHook>;
@@ -703,6 +708,9 @@ inline xsimd::batch<int64_t> cvtU32toI64(
     xsimd::batch<int32_t, xsimd::sse2> values) {
   return _mm256_cvtepu32_epi64(values);
 }
+// The blueprint (opDev #79) also carries SVE overloads guarded by a
+// SVE_BITS macro; SVE_BITS is not defined anywhere in this tree, so those
+// branches could never compile and are not carried over.
 #elif XSIMD_WITH_SSE2 || XSIMD_WITH_NEON
 inline xsimd::batch<int64_t> cvtU32toI64(simd::Batch64<int32_t> values) {
   int64_t lo = static_cast<uint32_t>(values.data[0]);
@@ -892,8 +900,9 @@ class DictionaryColumnVisitor
           dictMask,
           reinterpret_cast<const int32_t*>(filterCache() - 3),
           indices);
-      auto unknowns = simd::toBitMask(xsimd::batch_bool<int32_t>(
-          simd::reinterpretBatch<uint32_t>((cache & (kUnknown << 24)) << 1)));
+      auto unknowns = simd::toBitMask(
+          xsimd::batch_bool<int32_t>(simd::reinterpretBatch<uint32_t>(
+              (cache & (kUnknown << 24)) << 1)));
       auto passed = simd::toBitMask(
           xsimd::batch_bool<int32_t>(simd::reinterpretBatch<uint32_t>(cache)));
       if (UNLIKELY(unknowns)) {
@@ -1263,8 +1272,9 @@ class StringDictionaryColumnVisitor
       } else {
         cache = simd::gather<int32_t, int32_t, 1>(base, indices);
       }
-      auto unknowns = simd::toBitMask(xsimd::batch_bool<int32_t>(
-          simd::reinterpretBatch<uint32_t>((cache & (kUnknown << 24)) << 1)));
+      auto unknowns = simd::toBitMask(
+          xsimd::batch_bool<int32_t>(simd::reinterpretBatch<uint32_t>(
+              (cache & (kUnknown << 24)) << 1)));
       auto passed = simd::toBitMask(
           xsimd::batch_bool<int32_t>(simd::reinterpretBatch<uint32_t>(cache)));
       if (UNLIKELY(unknowns)) {
@@ -1369,6 +1379,8 @@ class DirectRleColumnVisitor
   using super = ColumnVisitor<T, TFilter, ExtractValues, isDense>;
 
  public:
+  static constexpr bool kSupportsDecoderBulkRead = true;
+
   DirectRleColumnVisitor(
       TFilter& filter,
       SelectiveColumnReader* reader,

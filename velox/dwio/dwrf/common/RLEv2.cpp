@@ -18,9 +18,39 @@
 #include "velox/dwio/common/SeekableInputStream.h"
 #include "velox/dwio/dwrf/common/Common.h"
 
+#include <atomic>
+
 namespace facebook::velox::dwrf {
 
 using memory::MemoryPool;
+
+/* ---- OmniSubOperator rlev2 seam ---------------------------------------- */
+
+namespace {
+/* Kernel return codes (OMNI_SUBOP_* in the OmniSubOperator library). */
+constexpr int32_t kRlev2Ok = 0;
+constexpr int32_t kRlev2NeedInput = 1;
+
+std::atomic<Rlev2NextBatchHook> rlev2NextBatchHook{nullptr};
+std::atomic<Rlev2SkipHook> rlev2SkipHook{nullptr};
+} // namespace
+
+/* Installed by librlev2_velox_plugin.so via dlsym at Gluten startup
+ * (registerUdf). With no plugin installed both stay null and every new
+ * path is gated off (byte-identical baseline). */
+extern "C" Rlev2NextBatchHook omniSubOpSetRlev2NextBatchHook(
+    Rlev2NextBatchHook hook) {
+  return rlev2NextBatchHook.exchange(hook);
+}
+
+extern "C" Rlev2SkipHook omniSubOpSetRlev2SkipHook(Rlev2SkipHook hook) {
+  return rlev2SkipHook.exchange(hook);
+}
+
+bool rlev2SubOpHooksInstalled() {
+  return rlev2NextBatchHook.load(std::memory_order_acquire) != nullptr &&
+      rlev2SkipHook.load(std::memory_order_acquire) != nullptr;
+}
 
 struct FixedBitSizes {
   enum FBS {
@@ -143,7 +173,9 @@ RleDecoderV2<isSigned>::RleDecoderV2(
       patchMask_(0),
       actualGap_(0),
       unpacked_(pool, 0),
-      unpackedPatch_(pool, 0) {}
+      unpackedPatch_(pool, 0),
+      subopState_(),
+      bulkScratch_(pool, 0) {}
 
 template RleDecoderV2<true>::RleDecoderV2(
     std::unique_ptr<dwio::common::SeekableInputStream> input,
@@ -173,12 +205,42 @@ template void RleDecoderV2<false>::seekToRowGroup(
 
 template <bool isSigned>
 void RleDecoderV2<isSigned>::skipPending() {
-  // simple for now, until perf tests indicate something encoding specific is
-  // needed
-  constexpr int64_t N = 64;
-  int64_t dummy[N];
   auto numValues = this->pendingSkip_;
   this->pendingSkip_ = 0;
+  if (numValues == 0) {
+    return;
+  }
+  if (auto hook = rlev2SkipHook.load(std::memory_order_acquire)) {
+    // OmniSubOperator kernel: encoding-aware skip (blueprint #61
+    // semantics). The engine members are packed into the kernel state on
+    // every entry (native per-value reads and kernel calls may
+    // interleave on this decoder) and synced back afterwards.
+    packMembersIntoSubop();
+    while (numValues > 0) {
+      uint64_t done = 0;
+      const int32_t rc = hook(&subopState_, numValues, &done);
+      if (rc == kRlev2Ok) {
+        // Kernel contract: OK skips the full request. A short skip would
+        // advance the row cursor past the stream cursor and silently
+        // shift every later value of this column, so keep this check in
+        // release builds too.
+        VELOX_CHECK_EQ(done, numValues);
+        numValues -= done;
+        break;
+      }
+      if (rc == kRlev2NeedInput) {
+        numValues -= done;
+        refillSubop();
+        continue;
+      }
+      VELOX_FAIL("rlev2 subop kernel fatal error ", rc);
+    }
+    syncMembersFromSubop();
+    return;
+  }
+  // baseline: decode-and-discard
+  constexpr int64_t N = 64;
+  int64_t dummy[N];
   while (numValues) {
     uint64_t nRead = std::min(N, numValues);
     doNext(dummy, nRead, nullptr);
@@ -623,5 +685,163 @@ int64_t RleDecoderV2<isSigned>::readValue() {
 template int64_t RleDecoderV2<true>::readValue();
 
 template int64_t RleDecoderV2<false>::readValue();
+
+/* ---- OmniSubOperator rlev2 seam: kernel-backed batch decode/skip ------- */
+
+template <bool isSigned>
+void RleDecoderV2<isSigned>::packMembersIntoSubop() {
+  // Engine members -> kernel state, on every kernel entry. The velox
+  // decoder and the kernel keep the same incremental run state (run
+  // machine, bit cursor, PATCHED pre-decode), so per-call packing keeps
+  // native per-value reads (readValue/next/doNext) and kernel calls
+  // coherent in both directions. The kernel-private carry fields
+  // (header/value staging, PATCHED pre-decode phase) are zero at every
+  // call boundary: NEED_INPUT is handled inside one seam call, so they
+  // are left untouched here.
+  static constexpr uint32_t kSubopScratch = 512 + 31;
+  // Capture the engine's logical patch-list length BEFORE growing the
+  // scratch buffers below: when a mid-run PATCHED_BASE run is handed over
+  // by the native pre-decode, unpackedPatch_.size() is the run's real pl
+  // (1..31). Reading it after the growth would report the scratch size
+  // (543) instead and corrupt patch_list_len, letting the kernel's patch
+  // bound (patch_idx < patch_list_len) run past the real list into stale
+  // scratch entries.
+  const uint64_t enginePatchListLen = unpackedPatch_.size();
+  if (unpacked_.size() < kSubopScratch) {
+    unpacked_.resize(kSubopScratch);
+  }
+  if (unpackedPatch_.size() < kSubopScratch) {
+    unpackedPatch_.resize(kSubopScratch);
+  }
+  Rlev2DecodeState& st = subopState_;
+  st.type = static_cast<int32_t>(type_);
+  st.first_byte = firstByte_;
+  st.byte_size = byteSize_;
+  st.bit_size = bitSize_;
+  st.run_length = runLength_;
+  st.run_read = runRead_;
+  st.base_value = base_;
+  st.cur_byte = curByte_;
+  st.bits_left = bitsLeft_;
+  st.first_value = firstValue_;
+  st.prev_value = prevValue_;
+  st.delta_base = deltaBase_;
+  st.patch_bit_size = patchBitSize_;
+  st.patch_mask = static_cast<uint64_t>(patchMask_);
+  st.cur_gap = curGap_;
+  st.cur_patch = static_cast<uint64_t>(curPatch_);
+  st.actual_gap = static_cast<uint64_t>(actualGap_);
+  st.patch_idx = patchIdx_;
+  st.unpacked_idx = unpackedIdx_;
+  st.unpacked = unpacked_.data();
+  st.unpacked_patch = unpackedPatch_.data();
+  st.unpacked_capacity = kSubopScratch;
+  st.is_signed = isSigned ? 1 : 0;
+  // Mid-run PATCHED_BASE: the engine materialized the run payload and
+  // the patch list in the scratch buffers; the list length is the
+  // engine's pre-growth unpackedPatch_ size (a real pl is 1..31; a
+  // scratch-sized value means the kernel owns the length and the state
+  // already carries it). (The patch-list bit width is only needed while
+  // the pre-decode runs, which never spans a call boundary, so it stays
+  // as-is.)
+  if (type_ == PATCHED_BASE && runRead_ != runLength_ &&
+      enginePatchListLen > 0 && enginePatchListLen <= 31) {
+    st.patch_list_len = static_cast<uint32_t>(enginePatchListLen);
+  }
+  if (this->bufferStart_ == nullptr && this->bufferEnd_ == nullptr) {
+    // Fresh decoder or seekToRowGroup: the engine window is unloaded —
+    // load the first block at the (seeked) stream position.
+    refillSubop();
+  } else {
+    st.buf_start = reinterpret_cast<const uint8_t*>(this->bufferStart_);
+    st.buf_end = reinterpret_cast<const uint8_t*>(this->bufferEnd_);
+  }
+}
+
+template <bool isSigned>
+void RleDecoderV2<isSigned>::refillSubop() {
+  int32_t bufferLength = 0;
+  const void* bufferPointer = nullptr;
+  const bool ret = this->inputStream_->Next(&bufferPointer, &bufferLength);
+  VELOX_CHECK(
+      ret,
+      "bad read in RleDecoderV2 subop refill, ",
+      this->inputStream_->getName());
+  subopState_.buf_start = static_cast<const uint8_t*>(bufferPointer);
+  subopState_.buf_end = subopState_.buf_start + bufferLength;
+}
+
+template <bool isSigned>
+void RleDecoderV2<isSigned>::syncMembersFromSubop() {
+  const Rlev2DecodeState& st = subopState_;
+  type_ = static_cast<EncodingType>(st.type);
+  firstByte_ = st.first_byte;
+  byteSize_ = st.byte_size;
+  bitSize_ = static_cast<uint32_t>(st.bit_size);
+  runLength_ = st.run_length;
+  runRead_ = st.run_read;
+  base_ = st.base_value;
+  curByte_ = static_cast<uint32_t>(st.cur_byte);
+  bitsLeft_ = st.bits_left;
+  this->bufferStart_ = reinterpret_cast<const char*>(st.buf_start);
+  this->bufferEnd_ = reinterpret_cast<const char*>(st.buf_end);
+  firstValue_ = st.first_value;
+  prevValue_ = st.prev_value;
+  deltaBase_ = st.delta_base;
+  patchBitSize_ = st.patch_bit_size;
+  patchMask_ = static_cast<int64_t>(st.patch_mask);
+  curGap_ = st.cur_gap;
+  curPatch_ = static_cast<int64_t>(st.cur_patch);
+  actualGap_ = static_cast<int64_t>(st.actual_gap);
+  patchIdx_ = st.patch_idx;
+  unpackedIdx_ = st.unpacked_idx;
+  if (type_ == PATCHED_BASE && runRead_ != runLength_ &&
+      st.patch_list_len > 0 && unpackedPatch_.size() > st.patch_list_len) {
+    // The kernel pre-decoded this run, so its state owns the true
+    // patch-list length; mirror it into the engine buffer's logical size
+    // so the native mid-run emission's bound (patchIdx_ <
+    // unpackedPatch_.size()) does not run past the real list into stale
+    // scratch entries. Shrink only: pack() keeps the size >= 543 > pl,
+    // and a shrinking resize never touches the entries [0, pl).
+    unpackedPatch_.resize(st.patch_list_len);
+  }
+}
+
+template <bool isSigned>
+uint64_t RleDecoderV2<isSigned>::nextBatch(int64_t* data, int32_t numValues) {
+  auto hook = rlev2NextBatchHook.load(std::memory_order_acquire);
+  VELOX_DCHECK(hook != nullptr, "nextBatch callers must be hook-gated");
+  if (numValues <= 0) {
+    return 0;
+  }
+  packMembersIntoSubop();
+  int32_t total = 0;
+  while (total < numValues) {
+    int32_t done = 0;
+    const int32_t rc =
+        hook(&subopState_, data + total, numValues - total, &done);
+    if (rc == kRlev2Ok) {
+      total += done;
+      // Kernel contract: OK serves the full request. A short read would
+      // leave the caller's buffer holding stale scratch values and
+      // surface as silently wrong query results, so keep this check in
+      // release builds too.
+      VELOX_CHECK_EQ(total, numValues);
+      break;
+    }
+    if (rc == kRlev2NeedInput) {
+      total += done;
+      refillSubop();
+      continue;
+    }
+    VELOX_FAIL("rlev2 subop kernel fatal error ", rc);
+  }
+  syncMembersFromSubop();
+  return static_cast<uint64_t>(total);
+}
+
+template uint64_t RleDecoderV2<true>::nextBatch(int64_t*, int32_t);
+
+template uint64_t RleDecoderV2<false>::nextBatch(int64_t*, int32_t);
 
 } // namespace facebook::velox::dwrf
